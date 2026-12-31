@@ -1,0 +1,10 @@
+{
+  "name": "Remix Aria Companion",
+  "description": "Here is a summary of the additions, changes, and explorations you carried out on Aria — Private Companion:\nAutonomous Self-Training \u0026 Web Research Engine:\nAdded backend autonomous web learning and curriculum distillation loops (server/autonomousLearner.ts, server/selfTrainer.ts, server/datasetDiscovery.ts, server/webLearner.ts).\nEnabled Aria to autonomously crawl trusted open datasets, scholarly OpenAlex papers, arXiv ML research, and news feeds in the background to build a local knowledge library and generate fine-tuning datasets (.aria-data/).\nAdvanced Studio \u0026 Local Model Inference:\nIntegrated full AI Music and Vocals Studio modules (server/studioGenerator.ts, server/localMusicProxy.ts, StudioPanel.tsx) supporting custom lyrics, Lo-Fi/synthwave track composition, vector SVG artwork generation, and proxying to local GPU music backends.\nBuilt a universal model provider abstraction (server/modelProviders.ts) allowing seamless switching between Google Gemini, local Ollama, LM Studio, and OpenAI-compatible endpoints.\nMulti-Phase Feature Roadmap \u0026 Security Planning:\nMapped out a comprehensive 6-phase enterprise roadmap (ROADMAP.md \u0026 user checklists) covering advanced user accounts, invitation-only beta access codes, companion management, and encrypted cloud synchronization.\nIterative Stability \u0026 Reversion:\nExperienced and troubleshot various deployment configurations, rate limits (429), content security policy logs, and caching edge cases.\nSuccessfully reverted back to your clean, stable baseline commit (408d629) as requested.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

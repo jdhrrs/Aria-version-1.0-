@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" fill="#0c0e14" />
+  <defs>
+    <radialGradient id="amberHalo" cx="50%" cy="50%" r="45%">
+      <stop offset="0%" stop-color="#e8b27a" stop-opacity="0.28" />
+      <stop offset="65%" stop-color="#c9894c" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#0c0e14" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="crescent" x1="160" y1="120" x2="340" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7dfc0" />
+      <stop offset="55%" stop-color="#e5aa70" />
+      <stop offset="100%" stop-color="#c47e45" />
+    </linearGradient>
+    <mask id="eclipseMask">
+      <rect width="512" height="512" fill="white" />
+      <circle cx="292" cy="256" r="118" fill="black" />
+    </mask>
+  </defs>
+  <circle cx="256" cy="256" r="210" fill="url(#amberHalo)" />
+  <circle cx="246" cy="256" r="134" fill="url(#crescent)" mask="url(#eclipseMask)" />
+</svg>

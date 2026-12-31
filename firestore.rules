@@ -1,0 +1,587 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all unspecified paths by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidBetaCodeId(id) {
+      return id is string && id.size() >= 6 && id.size() <= 32 && id.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isEmailVerified() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isEmailVerified() && request.auth.token.email == 'Okstateboy2015@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isEmailVerified() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidAdminRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.grantedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'avatarMode',
+          'betaAccessVerified',
+          'cloudSyncEnabled',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'avatarMode',
+          'betaAccessVerified',
+          'betaCodeId',
+          'activeCompanionId',
+          'cloudSyncEnabled',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.avatarMode in ['portrait', 'vrm'] &&
+        data.betaAccessVerified is bool &&
+        (!('betaCodeId' in data) || isValidBetaCodeId(data.betaCodeId)) &&
+        (!('activeCompanionId' in data) || isValidId(data.activeCompanionId)) &&
+        data.cloudSyncEnabled is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'email', 'recoveryEmail', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        (!('recoveryEmail' in data) || (data.recoveryEmail is string && data.recoveryEmail.size() <= 160)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBetaCode(data, codeId) {
+      return data.keys().hasAll([
+          'codeId',
+          'label',
+          'maxUses',
+          'usedCount',
+          'revoked',
+          'expiresAt',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'codeId',
+          'label',
+          'maxUses',
+          'usedCount',
+          'revoked',
+          'expiresAt',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.codeId is string && data.codeId == codeId && isValidBetaCodeId(data.codeId) &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 100 &&
+        data.maxUses is int && data.maxUses >= 1 && data.maxUses <= 10000 &&
+        data.usedCount is int && data.usedCount >= 0 && data.usedCount <= data.maxUses &&
+        data.revoked is bool &&
+        data.expiresAt is timestamp &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBetaRedemption(data, redemptionId) {
+      return data.keys().hasAll(['codeId', 'userId', 'redeemedAt']) &&
+        data.keys().hasOnly(['codeId', 'userId', 'redeemedAt']) &&
+        data.codeId is string && isValidBetaCodeId(data.codeId) &&
+        data.userId is string && isValidId(data.userId) &&
+        redemptionId == data.codeId + '_' + data.userId &&
+        data.redeemedAt is timestamp;
+    }
+
+    function isValidCompanionProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'name',
+          'personaPrompt',
+          'avatarMode',
+          'voiceName',
+          'voiceEnabled',
+          'autoSpeak',
+          'responseLength',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'name',
+          'personaPrompt',
+          'avatarMode',
+          'avatarAsset',
+          'voiceName',
+          'voiceEnabled',
+          'autoSpeak',
+          'responseLength',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 40 &&
+        data.personaPrompt is string && data.personaPrompt.size() <= 1200 &&
+        data.avatarMode in ['portrait', 'vrm'] &&
+        (!('avatarAsset' in data) || (data.avatarAsset is string && data.avatarAsset.size() <= 256)) &&
+        data.voiceName in ['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir'] &&
+        data.voiceEnabled is bool &&
+        data.autoSpeak is bool &&
+        data.responseLength in ['concise', 'balanced', 'detailed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCompanionMessage(data, userId, companionId) {
+      return data.keys().hasAll(['ownerId', 'companionId', 'role', 'mode', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['ownerId', 'companionId', 'role', 'mode', 'text', 'mood', 'createdAt']) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.companionId is string && data.companionId == companionId && isValidId(data.companionId) &&
+        data.role in ['user', 'assistant'] &&
+        data.mode in ['companion', 'study', 'tech'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 20000 &&
+        (!('mood' in data) || data.mood in ['neutral', 'happy', 'playful', 'thoughtful', 'relaxed', 'surprised', 'sad']) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCompanionMemory(data, userId, companionId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'companionId',
+          'type',
+          'topic',
+          'content',
+          'confidence',
+          'verified',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'companionId',
+          'type',
+          'topic',
+          'content',
+          'category',
+          'confidence',
+          'verified',
+          'encryptedPayload',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.companionId is string && data.companionId == companionId && isValidId(data.companionId) &&
+        data.type in ['personal', 'knowledge'] &&
+        data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 120 &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 2000 &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 60)) &&
+        data.confidence is number && data.confidence >= 0 && data.confidence <= 1 &&
+        data.verified is bool &&
+        (!('encryptedPayload' in data) || (data.encryptedPayload is string && data.encryptedPayload.size() <= 8000)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidKnowledgeEntry(data, userId) {
+      return data.keys().hasAll(['ownerId', 'topic', 'category', 'summary', 'verified', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'topic',
+          'category',
+          'summary',
+          'keyPoints',
+          'verified',
+          'license',
+          'contentHash',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 120 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000 &&
+        (!('keyPoints' in data) || (
+          data.keyPoints is list &&
+          data.keyPoints.size() <= 8 &&
+          (data.keyPoints.size() == 0 || (data.keyPoints[0] is string && data.keyPoints[0].size() <= 240))
+        )) &&
+        data.verified is bool &&
+        (!('license' in data) || (data.license is string && data.license.size() <= 80)) &&
+        (!('contentHash' in data) || (data.contentHash is string && data.contentHash.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUsageEvent(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'provider',
+          'model',
+          'feature',
+          'inputChars',
+          'outputChars',
+          'estimatedCostUsd',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'provider',
+          'model',
+          'feature',
+          'inputChars',
+          'outputChars',
+          'estimatedCostUsd',
+          'createdAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 40 &&
+        data.model is string && data.model.size() >= 1 && data.model.size() <= 80 &&
+        data.feature in ['chat', 'tts', 'studio-art', 'studio-music', 'studio-vocals', 'learn'] &&
+        data.inputChars is int && data.inputChars >= 0 && data.inputChars <= 1000000 &&
+        data.outputChars is int && data.outputChars >= 0 && data.outputChars <= 1000000 &&
+        data.estimatedCostUsd is number && data.estimatedCostUsd >= 0 && data.estimatedCostUsd <= 1000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidFeedbackReport(data) {
+      return data.keys().hasAll(['authorId', 'category', 'message', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['authorId', 'category', 'message', 'appVersion', 'status', 'createdAt', 'updatedAt']) &&
+        data.authorId is string && isValidId(data.authorId) &&
+        data.category in ['Feature Request', 'Feedback', 'Bug Report', 'Licensing'] &&
+        data.message is string && data.message.size() >= 3 && data.message.size() <= 2000 &&
+        (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 40)) &&
+        data.status in ['open', 'reviewed', 'resolved'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function hasValidAtomicBetaRedemption(userId, codeId) {
+      return isValidBetaCodeId(codeId) &&
+        existsAfter(/databases/$(database)/documents/betaRedemptions/$(codeId + '_' + userId));
+    }
+
+    // Connection health probe document (read-only single doc, contains no sensitive data)
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    // Administrator role registry
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) &&
+        isAdmin() &&
+        isValidAdminRecord(incoming(), userId) &&
+        incoming().grantedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isAdmin() &&
+        isValidAdminRecord(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().grantedAt == existing().grantedAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email']);
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // User profile & nested private/companion/knowledge/usage collections
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().betaAccessVerified == false ||
+          (incoming().betaAccessVerified == true && 'betaCodeId' in incoming() && hasValidAtomicBetaRedemption(userId, incoming().betaCodeId))
+        );
+      allow update: if isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarMode', 'activeCompanionId', 'cloudSyncEnabled', 'updatedAt']) &&
+            incoming().betaAccessVerified == existing().betaAccessVerified
+          ) ||
+          (
+            isOwner(userId) &&
+            existing().betaAccessVerified == false &&
+            incoming().betaAccessVerified == true &&
+            'betaCodeId' in incoming() &&
+            hasValidAtomicBetaRedemption(userId, incoming().betaCodeId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['betaAccessVerified', 'betaCodeId', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      // PII isolation subcollection (emails & recovery contacts)
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) &&
+          docId == 'contact' &&
+          isOwner(userId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) &&
+          docId == 'contact' &&
+          isOwner(userId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'recoveryEmail', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Per-user companions
+      match /companions/{companionId} {
+        allow get: if isValidId(userId) && isValidId(companionId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) &&
+          isValidId(companionId) &&
+          isOwner(userId) &&
+          isValidCompanionProfile(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) &&
+          isValidId(companionId) &&
+          isOwner(userId) &&
+          isValidCompanionProfile(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'personaPrompt',
+            'avatarMode',
+            'avatarAsset',
+            'voiceName',
+            'voiceEnabled',
+            'autoSpeak',
+            'responseLength',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(companionId) && (isOwner(userId) || isAdmin());
+
+        // Companion conversation messages (Master Gate requires parent companion)
+        match /messages/{messageId} {
+          allow get: if isValidId(userId) && isValidId(companionId) && isValidId(messageId) && (isOwner(userId) || isAdmin());
+          allow list: if isValidId(userId) && isValidId(companionId) && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId && resource.data.companionId == companionId;
+          allow create: if isValidId(userId) &&
+            isValidId(companionId) &&
+            isValidId(messageId) &&
+            isOwner(userId) &&
+            isValidCompanionMessage(incoming(), userId, companionId) &&
+            incoming().createdAt == request.time &&
+            exists(/databases/$(database)/documents/users/$(userId)/companions/$(companionId));
+          allow update: if false;
+          allow delete: if isValidId(userId) && isValidId(companionId) && isValidId(messageId) && (isOwner(userId) || isAdmin());
+        }
+
+        // Companion memories (Master Gate requires parent companion)
+        match /memories/{memoryId} {
+          allow get: if isValidId(userId) && isValidId(companionId) && isValidId(memoryId) && (isOwner(userId) || isAdmin());
+          allow list: if isValidId(userId) && isValidId(companionId) && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId && resource.data.companionId == companionId;
+          allow create: if isValidId(userId) &&
+            isValidId(companionId) &&
+            isValidId(memoryId) &&
+            isOwner(userId) &&
+            isValidCompanionMemory(incoming(), userId, companionId) &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time &&
+            exists(/databases/$(database)/documents/users/$(userId)/companions/$(companionId));
+          allow update: if isValidId(userId) &&
+            isValidId(companionId) &&
+            isValidId(memoryId) &&
+            isOwner(userId) &&
+            isValidCompanionMemory(incoming(), userId, companionId) &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().companionId == existing().companionId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'type',
+              'topic',
+              'content',
+              'category',
+              'confidence',
+              'verified',
+              'encryptedPayload',
+              'updatedAt'
+            ]) &&
+            exists(/databases/$(database)/documents/users/$(userId)/companions/$(companionId));
+          allow delete: if isValidId(userId) && isValidId(companionId) && isValidId(memoryId) && (isOwner(userId) || isAdmin());
+        }
+      }
+
+      // User knowledge library notes
+      match /knowledge/{noteId} {
+        allow get: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) &&
+          isValidId(noteId) &&
+          isOwner(userId) &&
+          isValidKnowledgeEntry(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) &&
+          isValidId(noteId) &&
+          isOwner(userId) &&
+          isValidKnowledgeEntry(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'topic',
+            'category',
+            'summary',
+            'keyPoints',
+            'verified',
+            'license',
+            'contentHash',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+      }
+
+      // User AI usage & cost events (append-only from client or admin)
+      match /usageEvents/{eventId} {
+        allow get: if isValidId(userId) && isValidId(eventId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) &&
+          isValidId(eventId) &&
+          isOwner(userId) &&
+          isValidUsageEvent(incoming(), userId) &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(eventId) && isAdmin();
+      }
+    }
+
+    // Beta invitation codes (no public listing; exact-code lookup and atomic single-use redemption)
+    match /betaCodes/{codeId} {
+      allow get: if isValidBetaCodeId(codeId) && (isEmailVerified() || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidBetaCodeId(codeId) &&
+        isAdmin() &&
+        isValidBetaCode(incoming(), codeId) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().usedCount == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidBetaCodeId(codeId) &&
+        isValidBetaCode(incoming(), codeId) &&
+        incoming().codeId == existing().codeId &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isEmailVerified() &&
+            existing().revoked == false &&
+            existing().usedCount < existing().maxUses &&
+            request.time < existing().expiresAt &&
+            incoming().usedCount == existing().usedCount + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['usedCount', 'updatedAt']) &&
+            existsAfter(/databases/$(database)/documents/betaRedemptions/$(codeId + '_' + request.auth.uid))
+          )
+        );
+      allow delete: if isValidBetaCodeId(codeId) && isAdmin();
+    }
+
+    // Immutable beta code redemption records
+    match /betaRedemptions/{redemptionId} {
+      allow get: if isValidId(redemptionId) &&
+        (isAdmin() || (isEmailVerified() && resource.data.userId == request.auth.uid));
+      allow list: if isAdmin() || (isEmailVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(redemptionId) &&
+        isEmailVerified() &&
+        isValidBetaRedemption(incoming(), redemptionId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().redeemedAt == request.time &&
+        exists(/databases/$(database)/documents/betaCodes/$(incoming().codeId)) &&
+        getAfter(/databases/$(database)/documents/betaCodes/$(incoming().codeId)).data.usedCount ==
+          get(/databases/$(database)/documents/betaCodes/$(incoming().codeId)).data.usedCount + 1;
+      allow update: if false;
+      allow delete: if isValidId(redemptionId) && isAdmin();
+    }
+
+    // Beta tester feedback & bug reports
+    match /feedback/{feedbackId} {
+      allow get: if isValidId(feedbackId) &&
+        (isAdmin() || (isEmailVerified() && resource.data.authorId == request.auth.uid));
+      allow list: if isAdmin() || (isEmailVerified() && resource.data.authorId == request.auth.uid);
+      allow create: if isValidId(feedbackId) &&
+        isEmailVerified() &&
+        isValidFeedbackReport(incoming()) &&
+        incoming().authorId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(feedbackId) &&
+        isAdmin() &&
+        isValidFeedbackReport(incoming()) &&
+        incoming().authorId == existing().authorId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        existing().status != 'resolved' &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isValidId(feedbackId) && isAdmin();
+    }
+  }
+}

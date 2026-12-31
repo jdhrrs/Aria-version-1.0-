@@ -1,0 +1,578 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Explicit administrator privilege registry document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-PII application profile and beta verification state for a registered user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "avatarMode": {
+          "type": "string",
+          "enum": ["portrait", "vrm"]
+        },
+        "betaAccessVerified": {
+          "type": "boolean"
+        },
+        "betaCodeId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "activeCompanionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cloudSyncEnabled": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "avatarMode",
+        "betaAccessVerified",
+        "cloudSyncEnabled",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document storing contact and recovery email addresses for a single user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "recoveryEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "createdAt", "updatedAt"]
+    },
+    "BetaCode": {
+      "title": "BetaCode",
+      "description": "Invite-only beta access code with expiration timestamp, redemption cap, and revocation state.",
+      "type": "object",
+      "properties": {
+        "codeId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "maxUses": {
+          "type": "integer"
+        },
+        "usedCount": {
+          "type": "integer"
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "codeId",
+        "label",
+        "maxUses",
+        "usedCount",
+        "revoked",
+        "expiresAt",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BetaRedemption": {
+      "title": "BetaRedemption",
+      "description": "Immutable per-user redemption audit record ensuring one-time use per user and atomic counter sync.",
+      "type": "object",
+      "properties": {
+        "codeId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "redeemedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["codeId", "userId", "redeemedAt"]
+    },
+    "CompanionProfile": {
+      "title": "CompanionProfile",
+      "description": "User-owned AI companion persona, avatar configuration, and voice preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "personaPrompt": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "avatarMode": {
+          "type": "string",
+          "enum": ["portrait", "vrm"]
+        },
+        "avatarAsset": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "voiceName": {
+          "type": "string",
+          "enum": ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"]
+        },
+        "voiceEnabled": {
+          "type": "boolean"
+        },
+        "autoSpeak": {
+          "type": "boolean"
+        },
+        "responseLength": {
+          "type": "string",
+          "enum": ["concise", "balanced", "detailed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "personaPrompt",
+        "avatarMode",
+        "voiceName",
+        "voiceEnabled",
+        "autoSpeak",
+        "responseLength",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanionMessage": {
+      "title": "CompanionMessage",
+      "description": "Conversation turn belonging exclusively to a single user-owned companion.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"]
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["companion", "study", "tech"]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "mood": {
+          "type": "string",
+          "enum": ["neutral", "happy", "playful", "thoughtful", "relaxed", "surprised", "sad"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "companionId", "role", "mode", "text", "createdAt"]
+    },
+    "CompanionMemory": {
+      "title": "CompanionMemory",
+      "description": "Structured or client-encrypted memory scoped to a specific user-owned companion.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["personal", "knowledge"]
+        },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "confidence": {
+          "type": "number"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "encryptedPayload": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "companionId",
+        "type",
+        "topic",
+        "content",
+        "confidence",
+        "verified",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "KnowledgeEntry": {
+      "title": "KnowledgeEntry",
+      "description": "User-saved web knowledge note synced across sessions.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "keyPoints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 240
+          }
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "license": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "contentHash": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "topic", "category", "summary", "verified", "createdAt", "updatedAt"]
+    },
+    "UsageEvent": {
+      "title": "UsageEvent",
+      "description": "Immutable AI usage and cost monitoring event for a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "feature": {
+          "type": "string",
+          "enum": ["chat", "tts", "studio-art", "studio-music", "studio-vocals", "learn"]
+        },
+        "inputChars": {
+          "type": "integer"
+        },
+        "outputChars": {
+          "type": "integer"
+        },
+        "estimatedCostUsd": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "provider",
+        "model",
+        "feature",
+        "inputChars",
+        "outputChars",
+        "estimatedCostUsd",
+        "createdAt"
+      ]
+    },
+    "FeedbackReport": {
+      "title": "FeedbackReport",
+      "description": "Beta tester feedback and bug report document.",
+      "type": "object",
+      "properties": {
+        "authorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Feature Request", "Feedback", "Bug Report", "Licensing"]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 2000
+        },
+        "appVersion": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "reviewed", "resolved"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["authorId", "category", "message", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminRecord"
+      },
+      "description": "Explicit administrator membership registry."
+    },
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Per-user non-PII profile, beta access verification status, and active companion pointer."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": {
+        "$ref": "#/entities/UserPrivateInfo"
+      },
+      "description": "Isolated PII document storing user email and recovery email."
+    },
+    "/betaCodes/{codeId}": {
+      "schema": {
+        "$ref": "#/entities/BetaCode"
+      },
+      "description": "Invite-only beta access codes managed by admins and atomically incremented upon redemption."
+    },
+    "/betaRedemptions/{redemptionId}": {
+      "schema": {
+        "$ref": "#/entities/BetaRedemption"
+      },
+      "description": "Immutable per-user beta code redemption records keyed as {codeId}_{userId}."
+    },
+    "/users/{userId}/companions/{companionId}": {
+      "schema": {
+        "$ref": "#/entities/CompanionProfile"
+      },
+      "description": "User-owned companion personas, avatars, and voice settings."
+    },
+    "/users/{userId}/companions/{companionId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/CompanionMessage"
+      },
+      "description": "Isolated conversation history belonging to a specific user-owned companion."
+    },
+    "/users/{userId}/companions/{companionId}/memories/{memoryId}": {
+      "schema": {
+        "$ref": "#/entities/CompanionMemory"
+      },
+      "description": "Isolated memories belonging to a specific user-owned companion."
+    },
+    "/users/{userId}/knowledge/{noteId}": {
+      "schema": {
+        "$ref": "#/entities/KnowledgeEntry"
+      },
+      "description": "User-owned saved web knowledge library entries."
+    },
+    "/users/{userId}/usageEvents/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/UsageEvent"
+      },
+      "description": "Immutable AI usage and cost tracking events per user."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": {
+        "$ref": "#/entities/FeedbackReport"
+      },
+      "description": "Beta tester feedback and bug reports."
+    }
+  }
+}
