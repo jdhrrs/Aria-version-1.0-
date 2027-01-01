@@ -16,8 +16,10 @@ import {
   Brain,
   BookOpen,
   User,
+  Users,
   AlertTriangle,
 } from 'lucide-react';
+import type {StorageProfile, WipeReport} from '../lib/storageVault';
 import {
   AMBIENT_OPTIONS,
   COMPANION_PRESETS,
@@ -32,6 +34,11 @@ import {soundEngine} from '../lib/soundEffects';
 interface MemoryPanelProps {
   settings: CompanionSettings;
   memories: StructuredMemory[];
+  profiles: StorageProfile[];
+  activeProfileId: string;
+  wipeReport?: WipeReport | null;
+  onCreateProfile: (label: string) => void;
+  onSwitchProfile: (profileId: string) => void;
   onOpenWebLearner: () => void;
   onUpdateSettings: (patch: Partial<CompanionSettings>) => void;
   onSelectPreset: (presetId: string) => void;
@@ -46,6 +53,11 @@ interface MemoryPanelProps {
 export function MemoryPanel({
   settings,
   memories,
+  profiles,
+  activeProfileId,
+  wipeReport,
+  onCreateProfile,
+  onSwitchProfile,
   onOpenWebLearner,
   onUpdateSettings,
   onSelectPreset,
@@ -75,9 +87,16 @@ export function MemoryPanel({
   const [editContent, setEditContent] = useState('');
   const [editTopic, setEditTopic] = useState('');
 
-  // Deduplication notice
+  // Deduplication & Profile notice
   const [dedupNotice, setDedupNotice] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [newProfileLabel, setNewProfileLabel] = useState('');
+  const [showNewProfileInput, setShowNewProfileInput] = useState(false);
+
+  const activeProfile = useMemo(
+    () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0],
+    [profiles, activeProfileId]
+  );
 
   // Filtered memory list
   const filteredMemories = useMemo(() => {
@@ -196,6 +215,86 @@ export function MemoryPanel({
               Add Memory
             </button>
           </div>
+        </div>
+
+        {/* Isolated Browser Profiles */}
+        <div className="rounded-2xl border border-white/[0.08] bg-[#12151d] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="h-4 w-4 text-[#e2a66e]" />
+              <span className="text-xs font-semibold text-[#f3f1ec]">
+                Profile &amp; Memory Isolation
+              </span>
+              <span className="rounded bg-[#e2a66e]/15 px-2 py-0.5 text-[10px] font-medium text-[#e2a66e]">
+                Active: {activeProfile?.label || 'Primary'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowNewProfileInput((v) => !v)}
+              className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-white/10 bg-[#171b26] px-2.5 text-[11px] font-medium text-[#d8dce5] hover:border-[#e2a66e]/50 hover:text-[#e2a66e]"
+            >
+              <Plus className="h-3 w-3" />
+              New Isolated Profile
+            </button>
+          </div>
+          <p className="text-[11px] leading-relaxed text-[#8d93a1]">
+            Each profile maintains its own separate storage namespace for chats, memories,
+            knowledge notes, settings, and Studio creations—multiple users on the same browser
+            never see or overwrite each other&apos;s records.
+          </p>
+
+          <div className="flex flex-wrap gap-1.5">
+            {profiles.map((prof) => {
+              const isCurrent = prof.id === activeProfileId;
+              return (
+                <button
+                  key={prof.id}
+                  type="button"
+                  onClick={() => {
+                    if (!isCurrent) onSwitchProfile(prof.id);
+                  }}
+                  className={`min-h-[32px] rounded-lg border px-3 text-xs font-medium transition ${
+                    isCurrent
+                      ? 'border-[#e2a66e] bg-[#e2a66e]/15 text-[#f3f1ec]'
+                      : 'border-white/10 bg-[#171b26] text-[#9da3b0] hover:border-white/25 hover:text-[#f3f1ec]'
+                  }`}
+                >
+                  {prof.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {showNewProfileInput && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const cleaned = newProfileLabel.trim();
+                if (!cleaned) return;
+                onCreateProfile(cleaned);
+                setNewProfileLabel('');
+                setShowNewProfileInput(false);
+              }}
+              className="flex gap-2 pt-1"
+            >
+              <input
+                type="text"
+                value={newProfileLabel}
+                onChange={(e) => setNewProfileLabel(e.target.value)}
+                maxLength={32}
+                placeholder="Profile name (e.g. Work, Alex, Guest)…"
+                className="h-[36px] min-w-0 flex-1 rounded-lg border border-white/10 bg-[#0f1219] px-3 text-xs text-[#f3f1ec] placeholder-[#7f8694] outline-none focus:border-[#e2a66e]/60"
+              />
+              <button
+                type="submit"
+                disabled={!newProfileLabel.trim()}
+                className="inline-flex h-[36px] shrink-0 items-center rounded-lg bg-[#e2a66e] px-3 text-xs font-semibold text-[#14100b] hover:bg-[#eab582] disabled:opacity-45"
+              >
+                Create &amp; Switch
+              </button>
+            </form>
+          )}
         </div>
 
         {dedupNotice && (
@@ -577,6 +676,26 @@ export function MemoryPanel({
             </button>
           )}
         </div>
+
+        {wipeReport && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 text-xs text-emerald-200">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+            <div className="space-y-0.5">
+              <div className="font-semibold text-emerald-100">
+                Permanent deletion complete across all local and server stores
+              </div>
+              <p className="text-[11px] text-emerald-200/80">
+                Removed {wipeReport.localStorageKeysRemoved} storage records, cleared session
+                storage, purged {wipeReport.indexedDbDatabasesCleared} IndexedDB stores and{' '}
+                {wipeReport.cachesCleared} offline caches
+                {wipeReport.serverIndexesCleared
+                  ? ', and wiped server background learning indexes.'
+                  : '.'}{' '}
+                Deleted entries will not reappear after refresh.
+              </p>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Persona appearance selector */}

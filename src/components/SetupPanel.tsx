@@ -21,6 +21,7 @@ import {
   RAM_TIER_MODELS,
 } from '../lib/androidBuilder';
 import {usePWAInstall} from '../hooks/usePWAInstall';
+import {apiFetch} from '../lib/apiClient';
 import {
   AvatarMode,
   DEFAULT_MODEL_PROVIDERS,
@@ -106,7 +107,7 @@ export function SetupPanel({
     setTesting(true);
     setProviderStatus(null);
     try {
-      const res = await fetch('/api/providers/test', {
+      const res = await apiFetch('/api/providers/test', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(modelProvider),

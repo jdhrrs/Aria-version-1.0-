@@ -19,6 +19,7 @@ import {
   Filter,
   X,
 } from 'lucide-react';
+import {apiFetch} from '../lib/apiClient';
 import {
   AutonomousStatus,
   DatasetFormat,
@@ -148,7 +149,7 @@ export function NewsPanel({
 
   // Fetch available source adapters on mount
   useEffect(() => {
-    fetch('/api/sources')
+    apiFetch('/api/sources')
       .then((r) => r.json())
       .then((d: {sources?: SourceMetadata[]}) => {
         if (Array.isArray(d.sources)) {
@@ -190,7 +191,7 @@ export function NewsPanel({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/news?topic=${topic}${refresh ? '&refresh=1' : ''}`);
+      const res = await apiFetch(`/api/news?topic=${topic}${refresh ? '&refresh=1' : ''}`);
       const data = (await res.json()) as {
         stories?: NewsStory[];
         fetchedAt?: string;
@@ -226,8 +227,8 @@ export function NewsPanel({
       try {
         const sourceParam = selectedSourceFilter !== 'all' ? `&sources=${selectedSourceFilter}` : '';
         const [webRes, multiRes] = await Promise.allSettled([
-          fetch(`/api/search?q=${encodeURIComponent(cleaned)}`).then((r) => r.json()),
-          fetch(`/api/sources/search?q=${encodeURIComponent(cleaned)}${sourceParam}`).then((r) =>
+          apiFetch(`/api/search?q=${encodeURIComponent(cleaned)}`).then((r) => r.json()),
+          apiFetch(`/api/sources/search?q=${encodeURIComponent(cleaned)}${sourceParam}`).then((r) =>
             r.json()
           ),
         ]);
@@ -255,7 +256,7 @@ export function NewsPanel({
   // Ingest / Learn handler
   const learnFromServer = useCallback(
     async (payload: {query?: string; url?: string; category?: string}) => {
-      const res = await fetch('/api/learn', {
+      const res = await apiFetch('/api/learn', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(payload),

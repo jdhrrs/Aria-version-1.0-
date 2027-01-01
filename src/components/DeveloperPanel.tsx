@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   User,
 } from 'lucide-react';
+import {apiFetch} from '../lib/apiClient';
 
 type FeedbackCategory = 'Feature Request' | 'Feedback' | 'Bug Report' | 'Licensing';
 
@@ -136,7 +137,7 @@ export function DeveloperPanel({companionName}: DeveloperPanelProps) {
     setSubmitResult(null);
 
     try {
-      const res = await fetch('/api/feedback', {
+      const res = await apiFetch('/api/feedback', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({

@@ -1,3 +1,4 @@
+import {apiFetch} from '../lib/apiClient';
 import type {LocalMusicConfig, LocalMusicEngine} from '../types';
 
 export interface LocalMusicHealthResult {
@@ -178,7 +179,7 @@ export async function testLocalMusicConnection(
   // Public HTTPS tunnel URLs go through the server proxy to avoid browser CORS blocks
   if (!isLocalNetworkUrl(endpointUrl)) {
     try {
-      const res = await fetch('/api/studio/local/health', {
+      const res = await apiFetch('/api/studio/local/health', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({endpointUrl, engine: config.engine}),
@@ -266,7 +267,7 @@ export async function generateLocalGpuSong(
         ? 'Sending song request to your GPU tunnel…'
         : 'Calling your custom music API…'
     );
-    const res = await fetch('/api/studio/local/generate', {
+    const res = await apiFetch('/api/studio/local/generate', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({

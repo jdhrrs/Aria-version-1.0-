@@ -1,3 +1,4 @@
+import net from 'net';
 import {GoogleGenAI} from '@google/genai';
 
 export type ModelProviderType = 'gemini' | 'ollama' | 'lmstudio' | 'openai-compatible';
@@ -72,6 +73,100 @@ const CHAT_REQUEST_OPTIONS = {
   },
 };
 
+function isBlockedPrivateOrMetadataIp(address: string, allowLoopback: boolean): boolean {
+  const cleaned = address.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!cleaned) return true;
+
+  if (net.isIPv4(cleaned)) {
+    const parts = cleaned.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 127) return !allowLoopback;
+    if (a === 0 || a === 10) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true; // Cloud metadata & link-local
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && (b === 0 || b === 168)) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+
+  if (net.isIPv6(cleaned)) {
+    if (cleaned === '::1') return !allowLoopback;
+    if (cleaned === '::') return true;
+    if (cleaned.startsWith('::ffff:')) {
+      return isBlockedPrivateOrMetadataIp(cleaned.slice('::ffff:'.length), allowLoopback);
+    }
+    if (
+      cleaned.startsWith('fc') ||
+      cleaned.startsWith('fd') ||
+      cleaned.startsWith('fe8') ||
+      cleaned.startsWith('fe9') ||
+      cleaned.startsWith('fea') ||
+      cleaned.startsWith('feb') ||
+      cleaned.startsWith('ff')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+export function validateProviderEndpointUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Please enter a valid model endpoint URL starting with http:// or https://.');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http:// and https:// model endpoint URLs are supported.');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Endpoint URLs must not contain embedded credentials.');
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (
+    !host ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.internal') ||
+    host === '169.254.169.254'
+  ) {
+    throw new Error('Internal metadata endpoints are not allowed.');
+  }
+
+  const isCloudRun = Boolean(process.env.K_SERVICE);
+  const isLoopbackHost =
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.endsWith('.localhost');
+
+  if (isCloudRun && isLoopbackHost) {
+    throw new Error('Localhost model endpoints cannot be reached from the hosted cloud server.');
+  }
+
+  const appPort = String(Number(process.env.PORT) || 3000);
+  const effectivePort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  if (isLoopbackHost && effectivePort === appPort) {
+    throw new Error('Model endpoint cannot point to the Aria server port.');
+  }
+
+  if (net.isIP(host) && isBlockedPrivateOrMetadataIp(host, !isCloudRun)) {
+    throw new Error('Private or reserved network IP addresses are not allowed for model endpoints.');
+  }
+
+  return parsed;
+}
+
 /**
  * Pings and discovers models from local or cloud endpoints.
  */
@@ -92,11 +187,15 @@ export async function testProviderConnection(
       activeModel: config.modelName || 'gemini-3.5-flash-lite',
       message: hasKey
         ? 'Connected to Google Gemini API (Cloud)'
-        : 'Missing GEMINI_API_KEY environment variable.',
+        : 'Cloud model credentials are not configured on this server.',
     };
   }
 
-  const baseEndpoint = (config.endpointUrl || (provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234/v1')).replace(/\/+$/, '');
+  const rawEndpoint = (
+    config.endpointUrl ||
+    (provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234/v1')
+  ).replace(/\/+$/, '');
+  const baseEndpoint = validateProviderEndpointUrl(rawEndpoint).toString().replace(/\/+$/, '');
 
   if (provider === 'ollama') {
     const controller = new AbortController();
@@ -104,6 +203,7 @@ export async function testProviderConnection(
     try {
       const res = await fetch(`${baseEndpoint}/api/tags`, {
         signal: controller.signal,
+        redirect: 'error',
         headers: {Accept: 'application/json'},
       });
       clearTimeout(timer);
@@ -162,6 +262,7 @@ export async function testProviderConnection(
 
     const res = await fetch(modelsUrl, {
       signal: controller.signal,
+      redirect: 'error',
       headers,
     });
     clearTimeout(timer);
@@ -270,7 +371,11 @@ export async function runProviderChat(params: {
     return tryGeminiFallback();
   }
 
-  const endpoint = (params.config.endpointUrl || (provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234/v1')).replace(/\/+$/, '');
+  const rawEndpoint = (
+    params.config.endpointUrl ||
+    (provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234/v1')
+  ).replace(/\/+$/, '');
+  const endpoint = validateProviderEndpointUrl(rawEndpoint).toString().replace(/\/+$/, '');
 
   // Local Ollama
   if (provider === 'ollama') {
@@ -288,6 +393,7 @@ export async function runProviderChat(params: {
 
       const res = await fetch(`${endpoint}/api/chat`, {
         method: 'POST',
+        redirect: 'error',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           model: modelName,
@@ -312,11 +418,11 @@ export async function runProviderChat(params: {
         usedProvider: 'ollama',
         usedModel: modelName,
       };
-    } catch (err) {
+    } catch {
       if (params.config.fallbackToGemini) {
         return tryGeminiFallback();
       }
-      throw new Error(`Local Ollama error: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error('Could not reach the configured local Ollama endpoint.');
     }
   }
 
@@ -350,6 +456,7 @@ export async function runProviderChat(params: {
 
     const res = await fetch(chatUrl, {
       method: 'POST',
+      redirect: 'error',
       headers,
       body: JSON.stringify({
         model: modelName,
@@ -375,11 +482,11 @@ export async function runProviderChat(params: {
       usedProvider: provider,
       usedModel: modelName,
     };
-  } catch (err) {
+  } catch {
     if (params.config.fallbackToGemini) {
       return tryGeminiFallback();
     }
-    throw new Error(`Model provider error: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error('Could not reach the configured model provider endpoint.');
   }
 }
 
@@ -415,12 +522,17 @@ export async function runProviderSynthesizer(params: {
     return tryGemini();
   }
 
-  const endpoint = (params.config.endpointUrl || (provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234/v1')).replace(/\/+$/, '');
+  const rawEndpoint = (
+    params.config.endpointUrl ||
+    (provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234/v1')
+  ).replace(/\/+$/, '');
+  const endpoint = validateProviderEndpointUrl(rawEndpoint).toString().replace(/\/+$/, '');
 
   if (provider === 'ollama') {
     try {
       const res = await fetch(`${endpoint}/api/generate`, {
         method: 'POST',
+        redirect: 'error',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           model: params.config.modelName || 'llama3.2',
@@ -443,6 +555,7 @@ export async function runProviderSynthesizer(params: {
     const chatUrl = endpoint.endsWith('/v1') ? `${endpoint}/chat/completions` : `${endpoint}/v1/chat/completions`;
     const res = await fetch(chatUrl, {
       method: 'POST',
+      redirect: 'error',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         model: params.config.modelName || 'local-model',

@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {apiFetch} from '../lib/apiClient';
 import {Mood, VoiceId} from '../types';
 
 interface SpeechRecognitionResultLike {
@@ -370,7 +371,7 @@ export function useVoiceEngine({
 
       try {
         const ctx = await ensureAudioContext();
-        const streamRes = await fetch('/api/tts-stream', {
+        const streamRes = await apiFetch('/api/tts-stream', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({text: cleaned, voice, mood}),
@@ -486,7 +487,7 @@ export function useVoiceEngine({
         }
 
         // Unary fallback only if streaming route is missing (404) or lacked a readable body
-        const res = await fetch('/api/tts', {
+        const res = await apiFetch('/api/tts', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({text: cleaned, voice, mood}),

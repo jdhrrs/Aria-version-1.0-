@@ -44,7 +44,7 @@ import {
   checkLocalMusicHealth,
   generateViaLocalMusicProxy,
 } from './server/localMusicProxy';
-import {apiRateLimiter} from './server/rateLimiter';
+import {apiRateLimiter, createRateLimiter} from './server/rateLimiter';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -730,8 +730,115 @@ const SEARCH_TOOLS = [
   },
 ];
 
+function toSafeApiError(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback;
+  const msg = err.message || '';
+  if (
+    /^(Please enter|Only http:\/\/|Endpoint URLs|Internal metadata|Localhost model|Model endpoint|Private or reserved|Local or internal|Could not resolve|Page took too long|No readable web content|Enter a topic|Message or image)/i.test(
+      msg
+    )
+  ) {
+    return msg.slice(0, 220);
+  }
+  return fallback;
+}
+
+function getAllowedHostSet(req: express.Request): Set<string> {
+  const allowed = new Set<string>();
+  const addHost = (raw?: string) => {
+    if (!raw) return;
+    const first = raw.split(',')[0].trim().toLowerCase();
+    if (first) allowed.add(first);
+  };
+  addHost(req.get('host'));
+  addHost(req.get('x-forwarded-host'));
+  if (process.env.APP_URL) {
+    try {
+      addHost(new URL(process.env.APP_URL).host);
+    } catch {
+      // Ignore invalid APP_URL
+    }
+  }
+  return allowed;
+}
+
+function secureTokenEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 const app = express();
-app.use(express.json({limit: '10mb'}));
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+const globalApiLimiter = createRateLimiter(120, 60 * 1000, 'api-global');
+const aiActionLimiter = createRateLimiter(30, 60 * 1000, 'api-ai');
+const proxyHealthLimiter = createRateLimiter(20, 60 * 1000, 'api-proxy');
+
+const chatJsonParser = express.json({limit: '6mb'});
+const defaultJsonParser = express.json({limit: '256kb'});
+
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+app.use('/api', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const secFetchSite = String(req.get('sec-fetch-site') || '').toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    res.status(403).json({error: 'Cross-site API requests are not permitted.'});
+    return;
+  }
+
+  const originHeader = req.get('origin');
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const allowedHosts = getAllowedHostSet(req);
+      if (!allowedHosts.has(originHost)) {
+        res.status(403).json({error: 'Cross-origin API requests are not permitted.'});
+        return;
+      }
+    } catch {
+      res.status(403).json({error: 'Invalid request origin.'});
+      return;
+    }
+  }
+
+  const requiredApiToken = (process.env.ARIA_API_TOKEN || '').trim();
+  if (requiredApiToken) {
+    const authHeader = req.get('authorization') || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!bearer || !secureTokenEquals(bearer, requiredApiToken)) {
+      res.status(401).json({error: 'Unauthorized API request.'});
+      return;
+    }
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    if (req.get('x-aria-client') !== '1') {
+      res.status(403).json({error: 'Unauthorized API request.'});
+      return;
+    }
+  }
+
+  next();
+});
+
+app.use('/api', globalApiLimiter);
+
+app.use('/api', (req, res, next) => {
+  if (req.path === '/chat') {
+    chatJsonParser(req, res, next);
+  } else {
+    defaultJsonParser(req, res, next);
+  }
+});
 
 interface IncomingKnowledgeNote {
   topic: string;
@@ -1040,8 +1147,7 @@ app.get('/api/news', async (req, res) => {
       stories,
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to fetch news right now.';
-    res.status(502).json({error: msg});
+    res.status(502).json({error: toSafeApiError(err, 'Unable to fetch news right now.')});
   }
 });
 
@@ -1059,8 +1165,7 @@ app.get('/api/search', async (req, res) => {
       results,
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to search the web right now.';
-    res.status(502).json({error: msg});
+    res.status(502).json({error: toSafeApiError(err, 'Unable to search the web right now.')});
   }
 });
 
@@ -1082,25 +1187,26 @@ app.get('/api/sources/search', async (req, res) => {
 
     const items = await queryMultiSources(rawQuery, targets.length > 0 ? targets : undefined);
     res.json({
-      query: rawQuery,
+      query: rawQuery.slice(0, 180),
       count: items.length,
       searchedAt: new Date().toISOString(),
       items,
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to query knowledge sources.';
-    res.status(502).json({error: msg});
+    res.status(502).json({error: toSafeApiError(err, 'Unable to query knowledge sources.')});
   }
 });
 
-app.post('/api/providers/test', async (req, res) => {
+app.post('/api/providers/test', proxyHealthLimiter, async (req, res) => {
   try {
     const status = await testProviderConnection(req.body ?? {});
     res.json(status);
   } catch (err) {
-    res.status(500).json({
+    const safeMsg = toSafeApiError(err, 'Unable to test model provider.');
+    const isValidationErr = safeMsg !== 'Unable to test model provider.';
+    res.status(isValidationErr ? 400 : 500).json({
       ok: false,
-      error: err instanceof Error ? err.message : 'Unable to test model provider.',
+      error: safeMsg,
     });
   }
 });
@@ -1332,15 +1438,21 @@ app.get('/api/autonomous/status', (req, res) => {
 
 app.post('/api/autonomous/config', (req, res) => {
   const {enabled, intervalMinutes, customTopics} = req.body ?? {};
+  const boundedTopics = Array.isArray(customTopics)
+    ? customTopics
+        .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        .slice(0, 30)
+        .map((t) => t.trim().slice(0, 100))
+    : undefined;
   const status = autonomousLearner.updateConfig({
     ...(typeof enabled === 'boolean' ? {enabled} : {}),
     ...(intervalMinutes !== undefined ? {intervalMinutes} : {}),
-    ...(Array.isArray(customTopics) ? {customTopics} : {}),
+    ...(boundedTopics !== undefined ? {customTopics: boundedTopics} : {}),
   });
   res.json(status);
 });
 
-app.post('/api/autonomous/run-now', async (_req, res) => {
+app.post('/api/autonomous/run-now', aiActionLimiter, async (_req, res) => {
   const result = await autonomousLearner.runCycle(true);
   res.json({
     ...result,
@@ -1362,7 +1474,7 @@ app.get('/api/autonomous/datasets', (_req, res) => {
   res.json({datasets: autonomousLearner.getDiscoveredDatasets(80)});
 });
 
-app.post('/api/autonomous/discover-datasets', async (_req, res) => {
+app.post('/api/autonomous/discover-datasets', aiActionLimiter, async (_req, res) => {
   const result = await autonomousLearner.discoverDatasetsNow();
   res.json({
     ...result,
@@ -1476,7 +1588,7 @@ app.post('/api/self-train/config', (req, res) => {
   res.json(status);
 });
 
-app.post('/api/self-train/run-now', async (_req, res) => {
+app.post('/api/self-train/run-now', aiActionLimiter, async (_req, res) => {
   const result = await selfTrainer.runCycle(true);
   res.json({
     ...result,
@@ -1503,7 +1615,7 @@ app.post('/api/self-train/clear', (_req, res) => {
   res.json({cleared: true, status: selfTrainer.getStatus()});
 });
 
-app.post('/api/studio/art', async (req, res) => {
+app.post('/api/studio/art', aiActionLimiter, async (req, res) => {
   try {
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 500) : '';
     const style =
@@ -1584,14 +1696,12 @@ app.post('/api/studio/art', async (req, res) => {
     const message =
       status === 429
         ? 'Rate limit reached right now—please wait a few seconds and try again.'
-        : err instanceof Error
-          ? err.message
-          : 'Could not generate artwork right now.';
+        : 'Could not generate artwork right now.';
     res.status(status).json({error: message});
   }
 });
 
-app.post('/api/studio/music', async (req, res) => {
+app.post('/api/studio/music', aiActionLimiter, async (req, res) => {
   try {
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 500) : '';
     const genre =
@@ -1677,7 +1787,7 @@ app.post('/api/studio/music', async (req, res) => {
   }
 });
 
-app.post('/api/studio/vocals', async (req, res) => {
+app.post('/api/studio/vocals', aiActionLimiter, async (req, res) => {
   try {
     const rawLyrics = typeof req.body?.lyrics === 'string' ? req.body.lyrics.trim() : '';
     const lyrics = rawLyrics
@@ -1759,14 +1869,12 @@ app.post('/api/studio/vocals', async (req, res) => {
     const message =
       status === 429
         ? 'Vocal studio is briefly rate-limited—try regenerating vocals in a few seconds.'
-        : err instanceof Error
-          ? err.message
-          : 'Could not generate vocal track right now.';
+        : 'Could not generate vocal track right now.';
     res.status(status).json({error: message});
   }
 });
 
-app.post('/api/studio/local/health', async (req, res) => {
+app.post('/api/studio/local/health', proxyHealthLimiter, async (req, res) => {
   try {
     const endpointUrl =
       typeof req.body?.endpointUrl === 'string' ? req.body.endpointUrl.trim().slice(0, 400) : '';
@@ -1778,19 +1886,19 @@ app.post('/api/studio/local/health', async (req, res) => {
     const result = await checkLocalMusicHealth(endpointUrl, engine);
     res.json(result);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to reach that server URL.';
+    const msg = err instanceof Error ? err.message : '';
     const isBlockedLocal = /local|internal|private|reserved/i.test(msg);
     res.status(400).json({
       ok: false,
       code: isBlockedLocal ? 'LOCAL_URL_BLOCKED' : 'INVALID_URL',
       error: isBlockedLocal
         ? 'The cloud server cannot reach localhost or private IPs directly. Use direct browser mode on your PC or paste an https:// Cloudflare/ngrok tunnel URL.'
-        : msg,
+        : 'Please enter a valid public https:// tunnel URL.',
     });
   }
 });
 
-app.post('/api/studio/local/generate', async (req, res) => {
+app.post('/api/studio/local/generate', proxyHealthLimiter, async (req, res) => {
   try {
     const endpointUrl =
       typeof req.body?.endpointUrl === 'string' ? req.body.endpointUrl.trim().slice(0, 400) : '';
@@ -1826,26 +1934,26 @@ app.post('/api/studio/local/generate', async (req, res) => {
       .set('Cache-Control', 'no-store')
       .send(buffer);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Could not generate audio from the tunnel URL.';
+    const msg = err instanceof Error ? err.message : '';
     const isBlockedLocal = /local|internal|private|reserved/i.test(msg);
     res.status(isBlockedLocal ? 400 : 502).json({
       code: isBlockedLocal ? 'LOCAL_URL_BLOCKED' : 'PROXY_ERROR',
       error: isBlockedLocal
         ? 'The cloud server cannot reach localhost or private IPs directly. Use direct browser mode on your PC or paste an https:// Cloudflare/ngrok tunnel URL.'
-        : msg,
+        : 'Could not generate audio from the tunnel URL.',
     });
   }
 });
 
-app.post('/api/learn', async (req, res) => {
+app.post('/api/learn', aiActionLimiter, async (req, res) => {
   try {
     const {query, url, category, providerConfig} = req.body ?? {};
     const result = await synthesizeWebTopic({query, url, category, providerConfig});
     res.json(result);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to learn from that source right now.';
-    const status = /No readable/i.test(msg) ? 404 : isRateLimitError(err) ? 429 : 400;
-    res.status(status).json({error: msg});
+    const safeMsg = toSafeApiError(err, 'Unable to learn from that source right now.');
+    const status = /No readable/i.test(safeMsg) ? 404 : isRateLimitError(err) ? 429 : 400;
+    res.status(status).json({error: safeMsg});
   }
 });
 
@@ -1926,7 +2034,7 @@ app.post('/api/feedback', feedbackRateLimiter, async (req, res) => {
     let emailError: string | undefined;
     const resendApiKey = cleanEnv(process.env.RESEND_API_KEY);
     if (!resendApiKey) {
-      emailError = 'Automatic email delivery is not active yet because RESEND_API_KEY was not detected by the server.';
+      emailError = 'Automatic email delivery is not configured on this server.';
     } else {
       try {
         let fromEmail = cleanEnv(process.env.FEEDBACK_FROM_EMAIL) || 'onboarding@resend.dev';
@@ -1950,15 +2058,10 @@ app.post('/api/feedback', feedbackRateLimiter, async (req, res) => {
         if (emailRes.ok) {
           deliveredViaEmail = true;
         } else {
-          const errPayload = (await emailRes.json().catch(() => null)) as {message?: string} | null;
-          const detail = errPayload?.message ? errPayload.message.slice(0, 220) : `HTTP ${emailRes.status}`;
-          emailError = `Email service rejected the send (${detail}).`;
+          emailError = `Email service declined delivery (HTTP ${emailRes.status}).`;
         }
-      } catch (fetchErr) {
-        emailError =
-          fetchErr instanceof Error
-            ? `Email service could not be reached (${fetchErr.message.slice(0, 140)}).`
-            : 'Email service could not be reached.';
+      } catch {
+        emailError = 'Email service could not be reached.';
       }
     }
 
@@ -1986,13 +2089,12 @@ app.post('/api/feedback', feedbackRateLimiter, async (req, res) => {
           ? `Saved locally, but automatic email did not go through: ${emailError} You can tap "Open in Email App" to send it directly to ${toEmail}.`
           : `Your message was saved for Justin Harris. Tap "Open in Email App" to also send it directly to ${toEmail}.`,
     });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to save feedback right now.';
-    res.status(500).json({error: msg});
+  } catch {
+    res.status(500).json({error: 'Unable to save feedback right now.'});
   }
 });
 
-app.post('/api/chat', async (req, res) => {
+app.post('/api/chat', aiActionLimiter, async (req, res) => {
   try {
     const {
       message,
@@ -2424,13 +2526,24 @@ app.post('/api/chat', async (req, res) => {
       usedModel: activeGeminiModel,
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to reach the conversation service.';
-    const status = msg.includes('API_KEY') || msg.includes('PERMISSION_DENIED') ? 403 : 502;
-    res.status(status).json({error: msg});
+    const rawMsg = err instanceof Error ? err.message : '';
+    const rateLimited = isRateLimitError(err);
+    if (rateLimited) {
+      res.status(429).json({error: 'Conversation service is temporarily busy. Please try again in a moment.'});
+      return;
+    }
+    const isAuthOrConfig = /API_KEY|PERMISSION_DENIED/i.test(rawMsg);
+    const safeMsg = toSafeApiError(
+      err,
+      isAuthOrConfig
+        ? 'Conversation service credentials are unavailable.'
+        : 'Unable to reach the conversation service right now.'
+    );
+    res.status(isAuthOrConfig ? 403 : 502).json({error: safeMsg});
   }
 });
 
-app.post('/api/tts', async (req, res) => {
+app.post('/api/tts', aiActionLimiter, async (req, res) => {
   try {
     const {text, voice, mood} = req.body ?? {};
     if (typeof text !== 'string' || !text.trim()) {
@@ -2504,12 +2617,15 @@ app.post('/api/tts', async (req, res) => {
     if (rateLimited) {
       ttsCooldownUntil = Date.now() + 5 * 60 * 1000;
     }
-    const msg = err instanceof Error ? err.message : 'Unable to synthesize speech.';
-    res.status(rateLimited ? 429 : 502).json({error: msg});
+    res.status(rateLimited ? 429 : 502).json({
+      error: rateLimited
+        ? 'Studio voice rate limit active; use device voice.'
+        : 'Unable to synthesize speech right now.',
+    });
   }
 });
 
-app.post('/api/tts-stream', async (req, res) => {
+app.post('/api/tts-stream', aiActionLimiter, async (req, res) => {
   const abortCtrl = new AbortController();
   res.on('close', () => {
     if (!res.writableEnded) {
@@ -2604,14 +2720,49 @@ app.post('/api/tts-stream', async (req, res) => {
     if (rateLimited) {
       ttsCooldownUntil = Date.now() + 5 * 60 * 1000;
     }
-    const msg = err instanceof Error ? err.message : 'Unable to stream speech.';
     if (!res.headersSent) {
-      res.status(rateLimited ? 429 : 502).json({error: msg});
+      res.status(rateLimited ? 429 : 502).json({
+        error: rateLimited
+          ? 'Studio voice rate limit active; use device voice.'
+          : 'Unable to stream speech right now.',
+      });
     } else {
       res.end();
     }
   }
 });
+
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({error: 'API endpoint not found.'});
+});
+
+app.use(
+  (
+    err: Error & {status?: number; type?: string},
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    if (err.type === 'entity.too.large' || err.status === 413) {
+      res.status(413).json({error: 'Request payload exceeds the maximum allowed size.'});
+      return;
+    }
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({error: 'Invalid JSON request body.'});
+      return;
+    }
+    if (req.path.startsWith('/api')) {
+      res.status(err.status && err.status >= 400 && err.status < 500 ? err.status : 500).json({
+        error: 'An unexpected server error occurred.',
+      });
+      return;
+    }
+    res.status(500).send('Internal server error.');
+  }
+);
 
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
@@ -2668,4 +2819,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VITEST) {
+  void startServer();
+}
+
+export {app};

@@ -41,6 +41,8 @@ import {
   renderSongToWavBlob,
   startSongPlayback,
 } from '../utils/musicEngine';
+import {apiFetch} from '../lib/apiClient';
+import {readScopedJson, writeScopedJson} from '../lib/storageVault';
 import {processVocalForMode} from '../utils/vocalSynth';
 
 const ART_STYLES = [
@@ -86,9 +88,6 @@ const SINGING_MODES: Array<{id: VocalStyleMode; label: string; hint: string}> = 
   {id: 'harmony', label: 'Choir FX', hint: 'Experimental stack'},
 ];
 
-const ART_STORAGE_KEY = 'aria.studio.artworks.v1';
-const MUSIC_STORAGE_KEY = 'aria.studio.tracks.v1';
-const LOCAL_MUSIC_CONFIG_KEY = 'aria.studio.localMusic.v1';
 const MAX_LYRICS_CHARS = 20000;
 
 const GPU_DURATION_OPTIONS = [30, 60, 90, 120] as const;
@@ -116,11 +115,13 @@ const ACESTEP_COMMANDS = [
   },
 ] as const;
 
-function loadLocalMusicConfig(): LocalMusicConfig {
+function loadLocalMusicConfig(profileId: string): LocalMusicConfig {
   try {
-    const raw = window.localStorage.getItem(LOCAL_MUSIC_CONFIG_KEY);
-    if (!raw) return DEFAULT_LOCAL_MUSIC_CONFIG;
-    const parsed = JSON.parse(raw) as Partial<LocalMusicConfig>;
+    const parsed = readScopedJson<Partial<LocalMusicConfig>>(
+      profileId,
+      'studio_local_music',
+      DEFAULT_LOCAL_MUSIC_CONFIG
+    );
     const engine: LocalMusicEngine =
       parsed.engine === 'acestep' || parsed.engine === 'custom' || parsed.engine === 'synth'
         ? parsed.engine
@@ -136,25 +137,6 @@ function loadLocalMusicConfig(): LocalMusicConfig {
     return {engine, endpointUrl, durationSeconds};
   } catch {
     return DEFAULT_LOCAL_MUSIC_CONFIG;
-  }
-}
-
-function loadLocal<T>(key: string): T[] {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocal<T>(key: string, items: T[]): void {
-  try {
-    window.localStorage.setItem(key, JSON.stringify(items));
-  } catch {
-    // Ignore storage quota errors
   }
 }
 
@@ -174,9 +156,10 @@ function safeFileName(raw: string): string {
 
 interface StudioPanelProps {
   companionName: string;
+  profileId?: string;
 }
 
-export function StudioPanel({companionName}: StudioPanelProps) {
+export function StudioPanel({companionName, profileId = 'default'}: StudioPanelProps) {
   const [tab, setTab] = useState<'art' | 'music'>('music');
 
   // Art Studio state
@@ -186,7 +169,7 @@ export function StudioPanel({companionName}: StudioPanelProps) {
   const [generatingArt, setGeneratingArt] = useState(false);
   const [artError, setArtError] = useState<string | null>(null);
   const [artworks, setArtworks] = useState<GeneratedArtwork[]>(() =>
-    loadLocal<GeneratedArtwork>(ART_STORAGE_KEY)
+    readScopedJson<GeneratedArtwork[]>(profileId, 'studio_artworks', [])
   );
   const [selectedArtId, setSelectedArtId] = useState<string | null>(null);
 
@@ -200,7 +183,7 @@ export function StudioPanel({companionName}: StudioPanelProps) {
   const [composeStage, setComposeStage] = useState<'idle' | 'beat' | 'vocals' | 'tuning'>('idle');
   const [musicError, setMusicError] = useState<string | null>(null);
   const [tracks, setTracks] = useState<GeneratedMusicTrack[]>(() =>
-    loadLocal<GeneratedMusicTrack>(MUSIC_STORAGE_KEY)
+    readScopedJson<GeneratedMusicTrack[]>(profileId, 'studio_tracks', [])
   );
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -220,7 +203,7 @@ export function StudioPanel({companionName}: StudioPanelProps) {
 
   // Local GPU Music Engine state (ACE-Step 1.5 / DiffRhythm / YuE)
   const [localMusicConfig, setLocalMusicConfig] = useState<LocalMusicConfig>(() =>
-    loadLocalMusicConfig()
+    loadLocalMusicConfig(profileId)
   );
   const [testingGpu, setTestingGpu] = useState(false);
   const [gpuHealth, setGpuHealth] = useState<LocalMusicHealthResult | null>(null);
@@ -260,21 +243,33 @@ export function StudioPanel({companionName}: StudioPanelProps) {
     return vocalBuffersRef.current.get(activeTrack.id) ?? null;
   }, [activeTrack, vocalCacheVersion]);
 
-  useEffect(() => {
-    saveLocal(ART_STORAGE_KEY, artworks);
-  }, [artworks]);
+  const skipInitialArtPersistRef = useRef(true);
+  const skipInitialTrackPersistRef = useRef(true);
+  const skipInitialMusicConfigPersistRef = useRef(true);
 
   useEffect(() => {
-    saveLocal(MUSIC_STORAGE_KEY, tracks);
-  }, [tracks]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(LOCAL_MUSIC_CONFIG_KEY, JSON.stringify(localMusicConfig));
-    } catch {
-      // Ignore storage quota errors
+    if (skipInitialArtPersistRef.current) {
+      skipInitialArtPersistRef.current = false;
+      return;
     }
-  }, [localMusicConfig]);
+    writeScopedJson(profileId, 'studio_artworks', artworks);
+  }, [artworks, profileId]);
+
+  useEffect(() => {
+    if (skipInitialTrackPersistRef.current) {
+      skipInitialTrackPersistRef.current = false;
+      return;
+    }
+    writeScopedJson(profileId, 'studio_tracks', tracks);
+  }, [tracks, profileId]);
+
+  useEffect(() => {
+    if (skipInitialMusicConfigPersistRef.current) {
+      skipInitialMusicConfigPersistRef.current = false;
+      return;
+    }
+    writeScopedJson(profileId, 'studio_local_music', localMusicConfig);
+  }, [localMusicConfig, profileId]);
 
   useEffect(() => {
     if (activeTrack) {
@@ -359,7 +354,7 @@ export function StudioPanel({companionName}: StudioPanelProps) {
   const fetchAndCacheVocals = useCallback(
     async (track: GeneratedMusicTrack, voice: VoiceId): Promise<AudioBuffer | null> => {
       if (!track.lyrics.trim()) return null;
-      const res = await fetch('/api/studio/vocals', {
+      const res = await apiFetch('/api/studio/vocals', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -523,7 +518,7 @@ export function StudioPanel({companionName}: StudioPanelProps) {
     setGeneratingArt(true);
     setArtError(null);
     try {
-      const res = await fetch('/api/studio/art', {
+      const res = await apiFetch('/api/studio/art', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({prompt, style: artStyle, aspectRatio}),
@@ -643,7 +638,7 @@ export function StudioPanel({companionName}: StudioPanelProps) {
       try {
         if (includeVocals && !lyricsToUse) {
           setGpuProgressText('Writing radio lyrics…');
-          const lyricsRes = await fetch('/api/studio/music', {
+          const lyricsRes = await apiFetch('/api/studio/music', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({prompt, genre: musicGenre, includeVocals: true}),
@@ -696,7 +691,7 @@ export function StudioPanel({companionName}: StudioPanelProps) {
 
     setComposeStage('beat');
     try {
-      const res = await fetch('/api/studio/music', {
+      const res = await apiFetch('/api/studio/music', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({

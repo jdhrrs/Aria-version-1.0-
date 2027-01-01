@@ -50,102 +50,30 @@ import {PWAInstallButton} from './components/PWAInstallButton';
 import {useVoiceEngine} from './hooks/useVoiceEngine';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {soundEngine} from './lib/soundEffects';
+import {apiFetch} from './lib/apiClient';
+import {
+  createIsolatedProfile,
+  loadProfileRegistry,
+  migrateLegacyKeysToDefaultProfile,
+  ProfileRegistry,
+  readScopedJson,
+  switchIsolatedProfile,
+  wipeAllAriaData,
+  WipeReport,
+  writeScopedJson,
+  writeScopedMessages,
+} from './lib/storageVault';
 
-const STORAGE_SETTINGS_KEY = 'aria_companion_settings_v1';
-const STORAGE_MESSAGES_KEY = 'aria_companion_messages_v1';
-const STORAGE_STUDY_MESSAGES_KEY = 'aria_study_messages_v1';
-const STORAGE_STUDY_PREFS_KEY = 'aria_study_prefs_v1';
-const STORAGE_TECH_MESSAGES_KEY = 'aria_tech_messages_v1';
-const STORAGE_TECH_PREFS_KEY = 'aria_tech_prefs_v1';
-const STORAGE_MEMORIES_KEY = 'aria_companion_memories_v1';
-const STORAGE_STRUCTURED_MEMORIES_KEY = 'aria_companion_memories_v2';
-const STORAGE_KNOWLEDGE_KEY = 'aria_companion_knowledge_v1';
-
-function loadJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+function getInitialProfileRegistry(): ProfileRegistry {
+  migrateLegacyKeysToDefaultProfile();
+  return loadProfileRegistry();
 }
 
-function persistMessages(key: string, list: ChatMessage[]): void {
-  const recent = list.slice(-120);
-  // Keep image thumbnails on the 6 most recent messages to avoid blowing localStorage quota
-  const trimmed = recent.map((msg, idx) =>
-    msg.images && idx < recent.length - 6 ? {...msg, images: undefined} : msg
-  );
-  try {
-    window.localStorage.setItem(key, JSON.stringify(trimmed));
-  } catch {
-    // Quota fallback: persist conversation text without image payloads
-    try {
-      const textOnly = recent.map((msg) => (msg.images ? {...msg, images: undefined} : msg));
-      window.localStorage.setItem(key, JSON.stringify(textOnly));
-    } catch {
-      // Ignore quota failures
-    }
-  }
-}
-
-function loadInitialMemories(): StructuredMemory[] {
-  try {
-    const v2 = window.localStorage.getItem(STORAGE_STRUCTURED_MEMORIES_KEY);
-    if (v2) {
-      const parsed = JSON.parse(v2) as StructuredMemory[];
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    }
-    // Attempt auto-migration from legacy v1
-    const v1 = window.localStorage.getItem(STORAGE_MEMORIES_KEY);
-    if (v1) {
-      const parsed = JSON.parse(v1) as Array<{id?: string; text?: string; createdAt?: number}>;
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.map((item, idx) => ({
-          id: item.id || `m-migrated-${idx}-${Date.now()}`,
-          type: 'personal' as const,
-          topic: (item.text || 'Core User Memory').slice(0, 32).trim(),
-          content: item.text || '',
-          dateCollected: new Date(item.createdAt || Date.now()).toISOString().slice(0, 10),
-          createdAt: item.createdAt || Date.now(),
-          confidence: 0.95,
-          verified: true,
-          tags: ['personal', 'migrated'],
-        }));
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return [
-    {
-      id: 'default-core-1',
-      type: 'personal',
-      topic: 'Privacy & Alignment',
-      content: 'Prefers honest, nuanced dialogue, local offline storage, and source-grounded learning.',
-      dateCollected: new Date().toISOString().slice(0, 10),
-      createdAt: Date.now() - 86400000,
-      confidence: 0.98,
-      verified: true,
-      tags: ['preference', 'core'],
-      category: 'Preferences',
-    },
-    {
-      id: 'default-know-1',
-      type: 'knowledge',
-      topic: 'Local AI Architecture',
-      content: 'Small parameter models (3B to 8B) running on mobile NPU or local endpoints (Ollama/LM Studio) deliver low-latency voice companionship.',
-      sourceName: 'System Knowledge',
-      license: 'Public Domain',
-      dateCollected: new Date().toISOString().slice(0, 10),
-      createdAt: Date.now() - 172800000,
-      confidence: 0.95,
-      verified: true,
-      tags: ['architecture', 'edge-ai'],
-      category: 'Edge Computing',
-    },
-  ];
+function loadProfileSettings(profileId: string): CompanionSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    ...readScopedJson<Partial<CompanionSettings>>(profileId, 'settings', {}),
+  };
 }
 
 function useIsDesktop(): boolean {
@@ -169,54 +97,82 @@ export default function App() {
   const isOnline = useOnlineStatus();
   const isDesktop = useIsDesktop();
 
-  const [settings, setSettings] = useState<CompanionSettings>(() => ({
-    ...DEFAULT_SETTINGS,
-    ...loadJson<Partial<CompanionSettings>>(STORAGE_SETTINGS_KEY, {}),
-  }));
+  const [profileRegistry, setProfileRegistry] = useState<ProfileRegistry>(() =>
+    getInitialProfileRegistry()
+  );
+  const activeProfileId = profileRegistry.activeProfileId;
+
+  const [settings, setSettings] = useState<CompanionSettings>(() =>
+    loadProfileSettings(profileRegistry.activeProfileId)
+  );
 
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
-    loadJson<ChatMessage[]>(STORAGE_MESSAGES_KEY, [])
+    readScopedJson<ChatMessage[]>(profileRegistry.activeProfileId, 'messages', [])
   );
 
   const [studyMessages, setStudyMessages] = useState<ChatMessage[]>(() =>
-    loadJson<ChatMessage[]>(STORAGE_STUDY_MESSAGES_KEY, [])
+    readScopedJson<ChatMessage[]>(profileRegistry.activeProfileId, 'study_messages', [])
   );
 
   const [techMessages, setTechMessages] = useState<ChatMessage[]>(() =>
-    loadJson<ChatMessage[]>(STORAGE_TECH_MESSAGES_KEY, [])
+    readScopedJson<ChatMessage[]>(profileRegistry.activeProfileId, 'tech_messages', [])
   );
 
   const [chatMode, setChatMode] = useState<ChatMode>(() => {
-    const prefs = loadJson<{mode?: ChatMode}>(STORAGE_STUDY_PREFS_KEY, {});
+    const prefs = readScopedJson<{mode?: ChatMode}>(
+      profileRegistry.activeProfileId,
+      'study_prefs',
+      {}
+    );
     return prefs.mode === 'study' || prefs.mode === 'tech' ? prefs.mode : 'companion';
   });
 
   const [studySubject, setStudySubject] = useState<StudySubject>(() => {
-    const prefs = loadJson<{subject?: StudySubject}>(STORAGE_STUDY_PREFS_KEY, {});
+    const prefs = readScopedJson<{subject?: StudySubject}>(
+      profileRegistry.activeProfileId,
+      'study_prefs',
+      {}
+    );
     return prefs.subject ?? 'math';
   });
 
   const [studyStyle, setStudyStyle] = useState<StudyStyle>(() => {
-    const prefs = loadJson<{style?: StudyStyle}>(STORAGE_STUDY_PREFS_KEY, {});
+    const prefs = readScopedJson<{style?: StudyStyle}>(
+      profileRegistry.activeProfileId,
+      'study_prefs',
+      {}
+    );
     return prefs.style === 'direct' ? 'direct' : 'guide';
   });
 
   const [techTopic, setTechTopic] = useState<TechTopic>(() => {
-    const prefs = loadJson<{topic?: TechTopic}>(STORAGE_TECH_PREFS_KEY, {});
+    const prefs = readScopedJson<{topic?: TechTopic}>(
+      profileRegistry.activeProfileId,
+      'tech_prefs',
+      {}
+    );
     return prefs.topic ?? 'code';
   });
 
   const [techStyle, setTechStyle] = useState<TechStyle>(() => {
-    const prefs = loadJson<{style?: TechStyle}>(STORAGE_TECH_PREFS_KEY, {});
+    const prefs = readScopedJson<{style?: TechStyle}>(
+      profileRegistry.activeProfileId,
+      'tech_prefs',
+      {}
+    );
     return prefs.style === 'quickfix' ? 'quickfix' : 'triage';
   });
 
-  const [memories, setMemories] = useState<StructuredMemory[]>(loadInitialMemories);
-
-  const [knowledgeNotes, setKnowledgeNotes] = useState<KnowledgeNote[]>(() =>
-    loadJson<KnowledgeNote[]>(STORAGE_KNOWLEDGE_KEY, [])
+  const [memories, setMemories] = useState<StructuredMemory[]>(() =>
+    readScopedJson<StructuredMemory[]>(profileRegistry.activeProfileId, 'memories', [])
   );
 
+  const [knowledgeNotes, setKnowledgeNotes] = useState<KnowledgeNote[]>(() =>
+    readScopedJson<KnowledgeNote[]>(profileRegistry.activeProfileId, 'knowledge', [])
+  );
+
+  const [wipeNonce, setWipeNonce] = useState(0);
+  const [wipeReport, setWipeReport] = useState<WipeReport | null>(null);
   const [newsPanelMode, setNewsPanelMode] = useState<PanelMode>('learn');
   const [desktopTab, setDesktopTab] = useState<ActiveTab>('chat');
   const [mobileView, setMobileView] = useState<'stage' | ActiveTab>('stage');
@@ -231,6 +187,8 @@ export default function App() {
   const [autonomousStatus, setAutonomousStatus] = useState<AutonomousStatus | null>(null);
   const [selfTrainStatus, setSelfTrainStatus] = useState<SelfTrainStatus | null>(null);
   const lastAutonomousSyncRef = useRef<number>(0);
+  const suppressPersistRef = useRef<boolean>(false);
+  const hydratedProfileRef = useRef<string>(profileRegistry.activeProfileId);
 
   const liveMobileUrl = useMemo(() => {
     if (typeof window === 'undefined') {
@@ -260,20 +218,43 @@ export default function App() {
   const knowledgeRef = useRef(knowledgeNotes);
   const settingsRef = useRef(settings);
 
+  const didMountPersistRef = useRef(false);
+
   useEffect(() => {
     messagesRef.current = messages;
-    persistMessages(STORAGE_MESSAGES_KEY, messages);
-  }, [messages]);
+    if (
+      !didMountPersistRef.current ||
+      suppressPersistRef.current ||
+      hydratedProfileRef.current !== activeProfileId
+    ) {
+      return;
+    }
+    writeScopedMessages(activeProfileId, 'messages', messages);
+  }, [activeProfileId, messages]);
 
   useEffect(() => {
     studyMessagesRef.current = studyMessages;
-    persistMessages(STORAGE_STUDY_MESSAGES_KEY, studyMessages);
-  }, [studyMessages]);
+    if (
+      !didMountPersistRef.current ||
+      suppressPersistRef.current ||
+      hydratedProfileRef.current !== activeProfileId
+    ) {
+      return;
+    }
+    writeScopedMessages(activeProfileId, 'study_messages', studyMessages);
+  }, [activeProfileId, studyMessages]);
 
   useEffect(() => {
     techMessagesRef.current = techMessages;
-    persistMessages(STORAGE_TECH_MESSAGES_KEY, techMessages);
-  }, [techMessages]);
+    if (
+      !didMountPersistRef.current ||
+      suppressPersistRef.current ||
+      hydratedProfileRef.current !== activeProfileId
+    ) {
+      return;
+    }
+    writeScopedMessages(activeProfileId, 'tech_messages', techMessages);
+  }, [activeProfileId, techMessages]);
 
   useEffect(() => {
     chatModeRef.current = chatMode;
@@ -281,49 +262,64 @@ export default function App() {
     studyStyleRef.current = studyStyle;
     techTopicRef.current = techTopic;
     techStyleRef.current = techStyle;
-    try {
-      window.localStorage.setItem(
-        STORAGE_STUDY_PREFS_KEY,
-        JSON.stringify({mode: chatMode, subject: studySubject, style: studyStyle})
-      );
-      window.localStorage.setItem(
-        STORAGE_TECH_PREFS_KEY,
-        JSON.stringify({topic: techTopic, style: techStyle})
-      );
-    } catch {
-      // Ignore quota failures
+    if (
+      !didMountPersistRef.current ||
+      suppressPersistRef.current ||
+      hydratedProfileRef.current !== activeProfileId
+    ) {
+      return;
     }
-  }, [chatMode, studySubject, studyStyle, techTopic, techStyle]);
+    writeScopedJson(activeProfileId, 'study_prefs', {
+      mode: chatMode,
+      subject: studySubject,
+      style: studyStyle,
+    });
+    writeScopedJson(activeProfileId, 'tech_prefs', {
+      topic: techTopic,
+      style: techStyle,
+    });
+  }, [activeProfileId, chatMode, studySubject, studyStyle, techTopic, techStyle]);
 
   useEffect(() => {
     memoriesRef.current = memories;
-    try {
-      window.localStorage.setItem(STORAGE_STRUCTURED_MEMORIES_KEY, JSON.stringify(memories));
-    } catch {
-      // Ignore quota failures
+    if (
+      !didMountPersistRef.current ||
+      suppressPersistRef.current ||
+      hydratedProfileRef.current !== activeProfileId
+    ) {
+      return;
     }
-  }, [memories]);
+    writeScopedJson(activeProfileId, 'memories', memories);
+  }, [activeProfileId, memories]);
 
   useEffect(() => {
     knowledgeRef.current = knowledgeNotes;
-    try {
-      window.localStorage.setItem(
-        STORAGE_KNOWLEDGE_KEY,
-        JSON.stringify(knowledgeNotes.slice(0, 500))
-      );
-    } catch {
-      // Ignore quota failures
+    if (
+      !didMountPersistRef.current ||
+      suppressPersistRef.current ||
+      hydratedProfileRef.current !== activeProfileId
+    ) {
+      return;
     }
-  }, [knowledgeNotes]);
+    writeScopedJson(activeProfileId, 'knowledge', knowledgeNotes.slice(0, 500));
+  }, [activeProfileId, knowledgeNotes]);
 
   useEffect(() => {
     settingsRef.current = settings;
-    try {
-      window.localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
-    } catch {
-      // Ignore quota failures
+    if (
+      !didMountPersistRef.current ||
+      suppressPersistRef.current ||
+      hydratedProfileRef.current !== activeProfileId
+    ) {
+      return;
     }
-  }, [settings]);
+    writeScopedJson(activeProfileId, 'settings', settings);
+  }, [activeProfileId, settings]);
+
+  useEffect(() => {
+    didMountPersistRef.current = true;
+    hydratedProfileRef.current = activeProfileId;
+  }, [activeProfileId]);
 
   useEffect(() => {
     return () => {
@@ -456,11 +452,13 @@ export default function App() {
         text: m.text,
       }));
 
+      suppressPersistRef.current = false;
+      setWipeReport(null);
       appendMessage(userMsg);
       setIsThinking(true);
 
       try {
-        const res = await fetch('/api/chat', {
+        const res = await apiFetch('/api/chat', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
@@ -630,6 +628,8 @@ export default function App() {
   }, [handleSendMessage]);
 
   const handleUpdateSettings = useCallback((patch: Partial<CompanionSettings>) => {
+    suppressPersistRef.current = false;
+    setWipeReport(null);
     setSettings((prev) => ({...prev, ...patch}));
   }, []);
 
@@ -682,6 +682,8 @@ export default function App() {
   const handleSelectPreset = useCallback((presetId: string) => {
     const preset = COMPANION_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
+    suppressPersistRef.current = false;
+    setWipeReport(null);
     setSettings((prev) => ({
       ...prev,
       presetId: preset.id,
@@ -693,6 +695,7 @@ export default function App() {
   }, []);
 
   const handleSelectVrmFile = useCallback((file: File) => {
+    suppressPersistRef.current = false;
     setVrmObjectUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return URL.createObjectURL(file);
@@ -702,10 +705,12 @@ export default function App() {
   }, []);
 
   const handleToggleAvatarMode = useCallback((mode: AvatarMode) => {
+    suppressPersistRef.current = false;
     setSettings((prev) => ({...prev, avatarMode: mode}));
   }, []);
 
   const handleUpdateModelProvider = useCallback((provider: ModelProviderConfig) => {
+    suppressPersistRef.current = false;
     setSettings((prev) => ({
       ...prev,
       modelProvider: provider,
@@ -714,6 +719,8 @@ export default function App() {
 
   const handleAddMemory = useCallback(
     (memoryData: Omit<StructuredMemory, 'id' | 'createdAt'>) => {
+      suppressPersistRef.current = false;
+      setWipeReport(null);
       setMemories((prev) => [
         {
           ...memoryData,
@@ -727,10 +734,12 @@ export default function App() {
   );
 
   const handleUpdateMemory = useCallback((id: string, patch: Partial<StructuredMemory>) => {
+    suppressPersistRef.current = false;
     setMemories((prev) => prev.map((m) => (m.id === id ? {...m, ...patch} : m)));
   }, []);
 
   const handleDeleteMemory = useCallback((id: string) => {
+    suppressPersistRef.current = false;
     setMemories((prev) => prev.filter((f) => f.id !== id));
   }, []);
 
@@ -760,6 +769,8 @@ export default function App() {
 
   const handleSaveKnowledge = useCallback(
     (entry: Omit<KnowledgeNote, 'id' | 'learnedAt'>) => {
+      suppressPersistRef.current = false;
+      setWipeReport(null);
       const topic = entry.topic.trim();
       const category = entry.category.trim() || 'General Knowledge';
       const summary = entry.summary.trim();
@@ -921,8 +932,8 @@ export default function App() {
       try {
         const sinceParam = initial ? 0 : lastAutonomousSyncRef.current;
         const [autoRes, trainRes] = await Promise.all([
-          fetch(`/api/autonomous/status?since=${sinceParam}`),
-          fetch('/api/self-train/status'),
+          apiFetch(`/api/autonomous/status?since=${sinceParam}`),
+          apiFetch('/api/self-train/status'),
         ]);
         if (autoRes.ok && !cancelled) {
           const status = (await autoRes.json()) as AutonomousStatus;
@@ -947,7 +958,7 @@ export default function App() {
 
   const handleToggleSelfTrain = useCallback(async (enabled: boolean) => {
     try {
-      const res = await fetch('/api/self-train/config', {
+      const res = await apiFetch('/api/self-train/config', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({enabled}),
@@ -963,7 +974,7 @@ export default function App() {
 
   const handleUpdateSelfTrainInterval = useCallback(async (intervalMinutes: number) => {
     try {
-      const res = await fetch('/api/self-train/config', {
+      const res = await apiFetch('/api/self-train/config', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({intervalMinutes}),
@@ -980,7 +991,7 @@ export default function App() {
   const handleRunSelfTrainNow = useCallback(async () => {
     setSelfTrainStatus((prev) => (prev ? {...prev, running: true, lastError: null} : prev));
     try {
-      const res = await fetch('/api/self-train/run-now', {method: 'POST'});
+      const res = await apiFetch('/api/self-train/run-now', {method: 'POST'});
       if (res.ok) {
         const data = (await res.json()) as {status?: SelfTrainStatus};
         if (data.status) setSelfTrainStatus(data.status);
@@ -992,7 +1003,7 @@ export default function App() {
 
   const handleDeleteSelfLesson = useCallback(async (id: string) => {
     try {
-      const res = await fetch(`/api/self-train/lessons/${encodeURIComponent(id)}`, {
+      const res = await apiFetch(`/api/self-train/lessons/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
@@ -1008,7 +1019,7 @@ export default function App() {
     async (enabled: boolean) => {
       handleUpdateSettings({autonomousCuriosity: enabled});
       try {
-        const res = await fetch('/api/autonomous/config', {
+        const res = await apiFetch('/api/autonomous/config', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({enabled}),
@@ -1027,7 +1038,7 @@ export default function App() {
   const handleUpdateAutonomousInterval = useCallback(
     async (intervalMinutes: number) => {
       try {
-        const res = await fetch('/api/autonomous/config', {
+        const res = await apiFetch('/api/autonomous/config', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({intervalMinutes}),
@@ -1050,7 +1061,7 @@ export default function App() {
       const current = autonomousStatus?.customTopics ?? [];
       if (current.some((t) => t.toLowerCase() === cleaned.toLowerCase())) return;
       try {
-        const res = await fetch('/api/autonomous/config', {
+        const res = await apiFetch('/api/autonomous/config', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({customTopics: [cleaned, ...current]}),
@@ -1070,7 +1081,7 @@ export default function App() {
     async (topic: string) => {
       const next = (autonomousStatus?.customTopics ?? []).filter((t) => t !== topic);
       try {
-        const res = await fetch('/api/autonomous/config', {
+        const res = await apiFetch('/api/autonomous/config', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({customTopics: next}),
@@ -1089,7 +1100,7 @@ export default function App() {
   const handleRunAutonomousNow = useCallback(async () => {
     setAutonomousStatus((prev) => (prev ? {...prev, running: true, lastError: null} : prev));
     try {
-      const res = await fetch('/api/autonomous/run-now', {method: 'POST'});
+      const res = await apiFetch('/api/autonomous/run-now', {method: 'POST'});
       if (res.ok) {
         const data = (await res.json()) as {status?: AutonomousStatus};
         if (data.status) mergeAutonomousNotes(data.status);
@@ -1104,7 +1115,7 @@ export default function App() {
       prev ? {...prev, running: true, currentTopic: 'Scanning open training datasets on the web', lastError: null} : prev
     );
     try {
-      const res = await fetch('/api/autonomous/discover-datasets', {method: 'POST'});
+      const res = await apiFetch('/api/autonomous/discover-datasets', {method: 'POST'});
       if (res.ok) {
         const data = (await res.json()) as {status?: AutonomousStatus};
         if (data.status) mergeAutonomousNotes(data.status);
@@ -1148,30 +1159,105 @@ export default function App() {
     URL.revokeObjectURL(url);
   }, [knowledgeNotes, memories, messages, settings, studyMessages, techMessages]);
 
-  const handleClearAllData = useCallback(() => {
+  const hydrateProfileState = useCallback((targetProfileId: string) => {
+    const studyPrefs = readScopedJson<{
+      mode?: ChatMode;
+      subject?: StudySubject;
+      style?: StudyStyle;
+    }>(targetProfileId, 'study_prefs', {});
+    const techPrefs = readScopedJson<{topic?: TechTopic; style?: TechStyle}>(
+      targetProfileId,
+      'tech_prefs',
+      {}
+    );
+
+    setSettings(loadProfileSettings(targetProfileId));
+    setMessages(readScopedJson<ChatMessage[]>(targetProfileId, 'messages', []));
+    setStudyMessages(readScopedJson<ChatMessage[]>(targetProfileId, 'study_messages', []));
+    setTechMessages(readScopedJson<ChatMessage[]>(targetProfileId, 'tech_messages', []));
+    setMemories(readScopedJson<StructuredMemory[]>(targetProfileId, 'memories', []));
+    setKnowledgeNotes(readScopedJson<KnowledgeNote[]>(targetProfileId, 'knowledge', []));
+    setChatMode(
+      studyPrefs.mode === 'study' || studyPrefs.mode === 'tech' ? studyPrefs.mode : 'companion'
+    );
+    setStudySubject(studyPrefs.subject ?? 'math');
+    setStudyStyle(studyPrefs.style === 'direct' ? 'direct' : 'guide');
+    setTechTopic(techPrefs.topic ?? 'code');
+    setTechStyle(techPrefs.style === 'quickfix' ? 'quickfix' : 'triage');
+    setActiveMood('neutral');
+    setErrorMessage(null);
+    setVrmObjectUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setVrmFileName(null);
+  }, []);
+
+  const handleCreateProfile = useCallback(
+    (label: string) => {
+      voice.stopSpeaking();
+      voice.stopListening();
+      soundEngine.stopThinking();
+      soundEngine.setAmbient('off', 0);
+      suppressPersistRef.current = false;
+      setWipeReport(null);
+      const {registry, newProfile} = createIsolatedProfile(label);
+      setProfileRegistry(registry);
+      hydrateProfileState(newProfile.id);
+    },
+    [hydrateProfileState, voice]
+  );
+
+  const handleSwitchProfile = useCallback(
+    (profileId: string) => {
+      voice.stopSpeaking();
+      voice.stopListening();
+      soundEngine.stopThinking();
+      soundEngine.setAmbient('off', 0);
+      suppressPersistRef.current = false;
+      setWipeReport(null);
+      const nextRegistry = switchIsolatedProfile(profileId);
+      setProfileRegistry(nextRegistry);
+      hydrateProfileState(nextRegistry.activeProfileId);
+    },
+    [hydrateProfileState, voice]
+  );
+
+  const handleClearAllData = useCallback(async () => {
     voice.stopSpeaking();
+    voice.stopListening();
     soundEngine.stopThinking();
     soundEngine.setAmbient('off', 0);
+    suppressPersistRef.current = true;
+    lastAutonomousSyncRef.current = 0;
+
     setMessages([]);
     setStudyMessages([]);
     setTechMessages([]);
     setMemories([]);
     setKnowledgeNotes([]);
     setSettings(DEFAULT_SETTINGS);
+    setChatMode('companion');
+    setStudySubject('math');
+    setStudyStyle('guide');
+    setTechTopic('code');
+    setTechStyle('triage');
     setActiveMood('neutral');
     setErrorMessage(null);
-    try {
-      window.localStorage.removeItem(STORAGE_SETTINGS_KEY);
-      window.localStorage.removeItem(STORAGE_MESSAGES_KEY);
-      window.localStorage.removeItem(STORAGE_STUDY_MESSAGES_KEY);
-      window.localStorage.removeItem(STORAGE_STUDY_PREFS_KEY);
-      window.localStorage.removeItem(STORAGE_TECH_MESSAGES_KEY);
-      window.localStorage.removeItem(STORAGE_TECH_PREFS_KEY);
-      window.localStorage.removeItem(STORAGE_MEMORIES_KEY);
-      window.localStorage.removeItem(STORAGE_KNOWLEDGE_KEY);
-    } catch {
-      // Ignore
-    }
+    setVrmObjectUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setVrmFileName(null);
+    setAutonomousStatus((prev) => (prev ? {...prev, recentNotes: [], totalLearned: 0} : null));
+    setSelfTrainStatus((prev) =>
+      prev ? {...prev, totalLessons: 0, totalEvaluations: 0, recentLessons: []} : null
+    );
+
+    const report = await wipeAllAriaData({includeServerIndexes: true});
+    setProfileRegistry(loadProfileRegistry());
+    setWipeNonce((n) => n + 1);
+    setWipeReport(report);
   }, [voice]);
 
   const handleReplayLast = useCallback(() => {
@@ -1320,7 +1406,11 @@ export default function App() {
                 />
               )}
               {desktopTab === 'studio' && (
-                <StudioPanel companionName={settings.name || 'Aria'} />
+                <StudioPanel
+                  key={`${activeProfileId}-${wipeNonce}`}
+                  companionName={settings.name || 'Aria'}
+                  profileId={activeProfileId}
+                />
               )}
               {desktopTab === 'news' && (
                 <NewsPanel
@@ -1356,6 +1446,11 @@ export default function App() {
                 <MemoryPanel
                   settings={settings}
                   memories={memories}
+                  profiles={profileRegistry.profiles}
+                  activeProfileId={activeProfileId}
+                  wipeReport={wipeReport}
+                  onCreateProfile={handleCreateProfile}
+                  onSwitchProfile={handleSwitchProfile}
                   onOpenWebLearner={handleOpenWebLearner}
                   onUpdateSettings={handleUpdateSettings}
                   onSelectPreset={handleSelectPreset}
@@ -1445,7 +1540,11 @@ export default function App() {
 
             {mobileView === 'studio' && (
               <div className="min-h-0 flex-1 bg-[#0e1118]">
-                <StudioPanel companionName={settings.name || 'Aria'} />
+                <StudioPanel
+                  key={`${activeProfileId}-${wipeNonce}`}
+                  companionName={settings.name || 'Aria'}
+                  profileId={activeProfileId}
+                />
               </div>
             )}
 
@@ -1487,6 +1586,11 @@ export default function App() {
                 <MemoryPanel
                   settings={settings}
                   memories={memories}
+                  profiles={profileRegistry.profiles}
+                  activeProfileId={activeProfileId}
+                  wipeReport={wipeReport}
+                  onCreateProfile={handleCreateProfile}
+                  onSwitchProfile={handleSwitchProfile}
                   onOpenWebLearner={handleOpenWebLearner}
                   onUpdateSettings={handleUpdateSettings}
                   onSelectPreset={handleSelectPreset}
