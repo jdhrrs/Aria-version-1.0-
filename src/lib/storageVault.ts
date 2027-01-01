@@ -39,7 +39,8 @@ export type StorageDomain =
   | 'knowledge'
   | 'studio_artworks'
   | 'studio_tracks'
-  | 'studio_local_music';
+  | 'studio_local_music'
+  | 'beta_access';
 
 const PROFILES_REGISTRY_KEY = 'aria_profiles_registry_v1';
 const SCOPED_KEY_PREFIX = 'aria_v2_p_';
@@ -240,6 +241,19 @@ export function switchIsolatedProfile(
   return next;
 }
 
+export function scrubSettingsSecrets<T>(value: T): T {
+  if (!value || typeof value !== 'object') return value;
+  const copy = {...(value as Record<string, unknown>)};
+  if (copy.modelProvider && typeof copy.modelProvider === 'object') {
+    const providerCopy = {...(copy.modelProvider as Record<string, unknown>)};
+    if ('apiKey' in providerCopy) {
+      delete providerCopy.apiKey;
+    }
+    copy.modelProvider = providerCopy;
+  }
+  return copy as T;
+}
+
 export function readScopedJson<T>(
   profileId: string,
   domain: StorageDomain,
@@ -250,7 +264,8 @@ export function readScopedJson<T>(
   try {
     const raw = storage.getItem(getScopedKey(profileId, domain));
     if (!raw) return fallback;
-    return JSON.parse(raw) as T;
+    const parsed = JSON.parse(raw) as T;
+    return domain === 'settings' ? scrubSettingsSecrets(parsed) : parsed;
   } catch {
     return fallback;
   }
@@ -264,7 +279,8 @@ export function writeScopedJson(
 ): void {
   if (!storage) return;
   try {
-    storage.setItem(getScopedKey(profileId, domain), JSON.stringify(value));
+    const safeValue = domain === 'settings' ? scrubSettingsSecrets(value) : value;
+    storage.setItem(getScopedKey(profileId, domain), JSON.stringify(safeValue));
   } catch {
     // Ignore quota errors
   }
@@ -306,6 +322,7 @@ const ALL_DOMAINS: StorageDomain[] = [
   'studio_artworks',
   'studio_tracks',
   'studio_local_music',
+  'beta_access',
 ];
 
 export function wipeProfileLocalStorage(

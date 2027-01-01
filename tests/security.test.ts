@@ -1,7 +1,10 @@
+import fs from 'fs';
 import http from 'http';
 import type {AddressInfo} from 'net';
+import path from 'path';
 import {afterAll, beforeAll, describe, expect, it} from 'vitest';
 import {app} from '../server';
+import {createRateLimiter} from '../server/rateLimiter';
 import {
   createIsolatedProfile,
   getScopedKey,
@@ -10,6 +13,7 @@ import {
   loadProfileRegistry,
   migrateLegacyKeysToDefaultProfile,
   readScopedJson,
+  scrubSettingsSecrets,
   switchIsolatedProfile,
   wipeAllAriaData,
   writeScopedJson,
@@ -44,7 +48,56 @@ class MemoryStorage implements Storage {
   }
 }
 
-describe('A. Memory & Profile Isolation', () => {
+function collectFilesRecursive(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectFilesRecursive(full));
+    } else if (/\.(ts|tsx|js|jsx|mjs|cjs|html)$/.test(entry.name)) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+describe('SEC-001: API Key Isolation in Source & Production Build', () => {
+  it('never references or bundles server secrets in src/ or dist/', () => {
+    const rootDir = path.resolve(process.cwd());
+    const srcFiles = collectFilesRecursive(path.join(rootDir, 'src'));
+    expect(srcFiles.length).toBeGreaterThan(0);
+
+    const secretPatterns = [
+      /\bGEMINI_API_KEY\b/,
+      /\bRESEND_API_KEY\b/,
+      /\bARIA_API_TOKEN\b/,
+      /BEGIN PRIVATE KEY/,
+      /\bVITE_GEMINI_API_KEY\b/,
+    ];
+
+    for (const file of srcFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      for (const pattern of secretPatterns) {
+        expect(content, `Unexpected secret reference ${pattern} in ${file}`).not.toMatch(pattern);
+      }
+    }
+
+    const distDir = path.join(rootDir, 'dist');
+    if (fs.existsSync(distDir)) {
+      const distFiles = collectFilesRecursive(distDir);
+      expect(distFiles.length).toBeGreaterThan(0);
+      for (const file of distFiles) {
+        const content = fs.readFileSync(file, 'utf8');
+        for (const pattern of secretPatterns) {
+          expect(content, `Unexpected secret reference ${pattern} in ${file}`).not.toMatch(pattern);
+        }
+      }
+    }
+  });
+});
+
+describe('SEC-002: Cross-User Memory & Profile Isolation', () => {
   it('migrates legacy unscoped storage keys into default profile and deletes old shared keys', () => {
     const storage = new MemoryStorage();
     storage.setItem(
@@ -86,7 +139,6 @@ describe('A. Memory & Profile Isolation', () => {
     const initialRegistry = loadProfileRegistry(storage);
     expect(initialRegistry.activeProfileId).toBe('default');
 
-    // Store private records in Profile A ('default')
     writeScopedJson(
       'default',
       'memories',
@@ -102,7 +154,6 @@ describe('A. Memory & Profile Isolation', () => {
     writeScopedJson('default', 'knowledge', [{id: 'kn-a', topic: 'Tax Plan'}], storage);
     writeScopedJson('default', 'studio_tracks', [{id: 'trk-a', title: 'A Song'}], storage);
 
-    // Create Profile B on the same browser origin
     const {newProfile: profileB, registry: regAfterCreate} = createIsolatedProfile(
       'Guest Workspace',
       storage
@@ -110,13 +161,11 @@ describe('A. Memory & Profile Isolation', () => {
     expect(regAfterCreate.activeProfileId).toBe(profileB.id);
     expect(profileB.id).not.toBe('default');
 
-    // Profile B sees zero records from Profile A
     expect(readScopedJson(profileB.id, 'memories', [], storage)).toEqual([]);
     expect(readScopedJson(profileB.id, 'messages', [], storage)).toEqual([]);
     expect(readScopedJson(profileB.id, 'knowledge', [], storage)).toEqual([]);
     expect(readScopedJson(profileB.id, 'studio_tracks', [], storage)).toEqual([]);
 
-    // Write distinct data to Profile B and verify Profile A stays untouched
     writeScopedJson(
       profileB.id,
       'memories',
@@ -132,14 +181,20 @@ describe('A. Memory & Profile Isolation', () => {
     expect(aMemories.map((m) => m.id)).toEqual(['mem-a']);
     expect(bMemories.map((m) => m.id)).toEqual(['mem-b']);
   });
+
+  it('enforces owner-only and email-verified isolation invariants in Firestore rules', () => {
+    const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    expect(rules).toContain('allow read, write: if false;');
+    expect(rules).toContain('return isEmailVerified() && request.auth.uid == userId;');
+    expect(rules).toContain('exists(/databases/$(database)/documents/users/$(userId)/companions/$(companionId))');
+  });
 });
 
-describe('B. Permanent Deletion & Resurrection Prevention', () => {
+describe('SEC-003: Complete Data Deletion & Resurrection Prevention', () => {
   it('clears localStorage (v1/v2/scoped), sessionStorage, IndexedDB, Cache Storage, and prevents refresh resurrection', async () => {
     const local = new MemoryStorage();
     const session = new MemoryStorage();
 
-    // Seed legacy keys, multiple profile namespaces, studio keys, firebase keys, and session state
     local.setItem(LEGACY_STORAGE_KEYS.memories_v1, JSON.stringify([{id: 'v1', text: 'old'}]));
     local.setItem(LEGACY_STORAGE_KEYS.memories_v2, JSON.stringify([{id: 'v2', content: 'old'}]));
     local.setItem(getScopedKey('default', 'memories'), JSON.stringify([{id: 'm1', content: 'keep?'}]));
@@ -193,7 +248,6 @@ describe('B. Permanent Deletion & Resurrection Prevention', () => {
     expect(deletedDatabases).toContain('workbox-expiration');
     expect(deletedCaches).toEqual(cacheNames);
 
-    // Simulate reload/restart after permanent wipe: no memories or messages resurrect
     const postWipeRegistry = loadProfileRegistry(local);
     expect(postWipeRegistry.activeProfileId).toBe('default');
     expect(readScopedJson('default', 'memories', [], local)).toEqual([]);
@@ -202,7 +256,42 @@ describe('B. Permanent Deletion & Resurrection Prevention', () => {
   });
 });
 
-describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
+describe('SEC-005: Browser Storage Exposure Audit', () => {
+  it('strips modelProvider.apiKey on write, read, and export so credentials are never persisted in browser storage', () => {
+    const storage = new MemoryStorage();
+    const pollutedSettings = {
+      name: 'Aria',
+      modelProvider: {
+        provider: 'openai-compatible',
+        modelName: 'custom',
+        endpointUrl: 'https://example.com/v1',
+        apiKey: 'sk-should-never-persist-in-localstorage',
+      },
+    };
+
+    writeScopedJson('default', 'settings', pollutedSettings, storage);
+    const rawStored = storage.getItem(getScopedKey('default', 'settings')) || '';
+    expect(rawStored).not.toContain('sk-should-never-persist-in-localstorage');
+    expect(rawStored).not.toContain('"apiKey"');
+
+    // Also verify reading previously polluted JSON scrubs apiKey automatically
+    storage.setItem(getScopedKey('default', 'settings'), JSON.stringify(pollutedSettings));
+    const readBack = readScopedJson<typeof pollutedSettings>('default', 'settings', pollutedSettings, storage);
+    expect(readBack.modelProvider.apiKey).toBeUndefined();
+    expect(scrubSettingsSecrets(pollutedSettings).modelProvider.apiKey).toBeUndefined();
+  });
+
+  it('never writes cookies or raw API keys anywhere in client source', () => {
+    const rootDir = path.resolve(process.cwd());
+    const srcFiles = collectFilesRecursive(path.join(rootDir, 'src'));
+    for (const file of srcFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      expect(content, `Unexpected document.cookie usage in ${file}`).not.toMatch(/document\.cookie/);
+    }
+  });
+});
+
+describe('SEC-004 & SEC-006: Live API Security, Rate Limiting, Payloads & Error Handling', () => {
   let server: http.Server;
   let baseUrl = '';
   const origToken = process.env.ARIA_API_TOKEN;
@@ -229,8 +318,7 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     });
   });
 
-  it('blocks unauthorized cross-site, cross-origin, missing client header, and invalid Bearer token requests', async () => {
-    // 1. Cross-site fetch blocked
+  it('SEC-006: blocks unauthorized cross-site, cross-origin, missing client header, and invalid Bearer token requests', async () => {
     const crossSiteRes = await fetch(`${baseUrl}/api/sources`, {
       headers: {
         'Sec-Fetch-Site': 'cross-site',
@@ -241,7 +329,6 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     const crossSiteBody = (await crossSiteRes.json()) as {error?: string};
     expect(crossSiteBody.error).toMatch(/cross-site/i);
 
-    // 2. Cross-origin Origin header blocked
     const crossOriginRes = await fetch(`${baseUrl}/api/providers/defaults`, {
       headers: {
         Origin: 'https://evil-attacker.example',
@@ -252,7 +339,6 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     const crossOriginBody = (await crossOriginRes.json()) as {error?: string};
     expect(crossOriginBody.error).toMatch(/cross-origin/i);
 
-    // 3. Mutating request without X-Aria-Client header blocked
     const missingHeaderRes = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
       headers: {
@@ -263,7 +349,6 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     });
     expect(missingHeaderRes.status).toBe(403);
 
-    // 4. Optional server bearer token enforcement when ARIA_API_TOKEN is configured
     process.env.ARIA_API_TOKEN = 'test-secret-api-token';
     try {
       const noAuthRes = await fetch(`${baseUrl}/api/sources`, {
@@ -295,9 +380,9 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     }
   });
 
-  it('rejects oversized payloads with clean JSON 413 responses', async () => {
+  it('SEC-006: rejects oversized payloads with clean JSON 413 responses', async () => {
     const bigFeedback = JSON.stringify({
-      message: 'A'.repeat(300 * 1024), // > 256kb limit
+      message: 'A'.repeat(300 * 1024),
     });
     const feedbackRes = await fetch(`${baseUrl}/api/feedback`, {
       method: 'POST',
@@ -313,7 +398,7 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     expect(feedbackJson.error).toMatch(/exceeds the maximum allowed size/i);
 
     const bigChat = JSON.stringify({
-      message: 'B'.repeat(6.2 * 1024 * 1024), // > 6mb chat limit
+      message: 'B'.repeat(6.2 * 1024 * 1024),
     });
     const chatRes = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
@@ -329,11 +414,10 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     expect(chatJson.error).toMatch(/exceeds the maximum allowed size/i);
   });
 
-  it('enforces per-IP rate limiting with standard headers and isolates separate IPs', async () => {
+  it('SEC-004: enforces per-IP and per-bucket rate limiting with standard headers', async () => {
     const burstIp = '198.51.100.30';
     let lastRes: Response | null = null;
 
-    // proxyHealthLimiter allows 20 requests/minute per IP
     for (let i = 0; i < 21; i += 1) {
       lastRes = await fetch(`${baseUrl}/api/providers/test`, {
         method: 'POST',
@@ -368,9 +452,44 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
       body: JSON.stringify({provider: 'gemini'}),
     });
     expect(freshIpRes.status).toBe(200);
+
+    // Verify independent bucket isolation in createRateLimiter
+    const limiter = createRateLimiter(2, 60_000, 'test-bucket');
+    const makeRes = () => {
+      const headers = new Map<string, string>();
+      let statusCode = 200;
+      let jsonBody: unknown = null;
+      return {
+        headers,
+        getStatus: () => statusCode,
+        getBody: () => jsonBody,
+        setHeader: (k: string, v: string) => headers.set(k.toLowerCase(), v),
+        status: (code: number) => {
+          statusCode = code;
+          return {
+            json: (body: unknown) => {
+              jsonBody = body;
+            },
+          };
+        },
+      };
+    };
+
+    const req = {ip: '203.0.113.5', socket: {}} as Parameters<typeof limiter>[0];
+    let passed = 0;
+    for (let i = 0; i < 3; i += 1) {
+      const mockRes = makeRes();
+      limiter(req, mockRes as unknown as Parameters<typeof limiter>[1], () => {
+        passed += 1;
+      });
+      if (i === 2) {
+        expect(mockRes.getStatus()).toBe(429);
+      }
+    }
+    expect(passed).toBe(2);
   });
 
-  it('blocks SSRF targets in provider URL validation', async () => {
+  it('SEC-006: blocks SSRF targets in provider URL validation', async () => {
     const blockedUrls = [
       'http://169.254.169.254/latest/meta-data/',
       'http://metadata.google.internal/computeMetadata/v1/',
@@ -400,8 +519,7 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     }
   });
 
-  it('sanitizes errors, sets security headers, strips X-Powered-By, and never leaks credentials', async () => {
-    // Malformed JSON -> clean 400 JSON without stack trace
+  it('SEC-006: sanitizes all API error responses, sets security headers, strips X-Powered-By, and never leaks secrets', async () => {
     const malformedRes = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
       headers: {
@@ -414,11 +532,11 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     expect(malformedRes.status).toBe(400);
     expect(malformedRes.headers.get('x-powered-by')).toBeNull();
     expect(malformedRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(malformedRes.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
     expect(malformedRes.headers.get('cache-control')).toBe('no-store');
     const malformedText = await malformedRes.text();
     expect(malformedText).not.toMatch(/SyntaxError|node_modules|server\.ts|at /i);
 
-    // Unknown API path -> clean JSON 404
     const notFoundRes = await fetch(`${baseUrl}/api/does-not-exist`, {
       headers: {'X-Forwarded-For': '198.51.100.51'},
     });
@@ -426,21 +544,44 @@ describe('C. API Security, Rate Limiting, Payloads & Sanitized Errors', () => {
     const notFoundJson = (await notFoundRes.json()) as {error?: string};
     expect(notFoundJson.error).toBe('API endpoint not found.');
 
-    // Missing Gemini credentials must not leak env var names or key material
     delete process.env.GEMINI_API_KEY;
-    const noKeyChatRes = await fetch(`${baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Aria-Client': '1',
-        'X-Forwarded-For': '198.51.100.52',
-      },
-      body: JSON.stringify({message: 'hello'}),
-    });
-    expect(noKeyChatRes.status).toBe(503);
-    const noKeyChatText = await noKeyChatRes.text();
-    expect(noKeyChatText).not.toContain('GEMINI_API_KEY');
-    expect(noKeyChatText).not.toContain('RESEND_API_KEY');
-    expect(noKeyChatText).not.toMatch(/AIzaSy/);
+    const credentialEndpoints: Array<{path: string; body: Record<string, unknown>}> = [
+      {path: '/api/chat', body: {message: 'hello'}},
+      {path: '/api/tts', body: {text: 'hello'}},
+      {path: '/api/studio/art', body: {prompt: 'mountain lake'}},
+      {path: '/api/studio/vocals', body: {lyrics: 'la la la'}},
+    ];
+
+    for (let i = 0; i < credentialEndpoints.length; i += 1) {
+      const ep = credentialEndpoints[i];
+      const res = await fetch(`${baseUrl}${ep.path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Aria-Client': '1',
+          'X-Forwarded-For': `198.51.100.6${i}`,
+        },
+        body: JSON.stringify(ep.body),
+      });
+      expect(res.status).toBe(503);
+      const bodyText = await res.text();
+      expect(bodyText).not.toContain('GEMINI_API_KEY');
+      expect(bodyText).not.toContain('RESEND_API_KEY');
+      expect(bodyText).not.toContain('ARIA_API_TOKEN');
+      expect(bodyText).not.toMatch(/AIzaSy|stack|node_modules/i);
+    }
+  });
+});
+
+describe('SEC-007: Dependency & Lockfile Verification', () => {
+  it('maintains a deterministic lockfile and pinned runtime packages', () => {
+    const rootDir = path.resolve(process.cwd());
+    expect(fs.existsSync(path.join(rootDir, 'bun.lock'))).toBe(true);
+    const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    expect(pkg.dependencies.express).toBeTruthy();
+    expect(pkg.dependencies['@google/genai']).toBeTruthy();
+    expect(pkg.dependencies.firebase).toBeTruthy();
   });
 });

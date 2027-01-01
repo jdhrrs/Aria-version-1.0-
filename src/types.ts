@@ -11,7 +11,7 @@ export type VoiceId = 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
 
 export type AvatarMode = 'portrait' | 'vrm';
 
-export type ActiveTab = 'chat' | 'studio' | 'news' | 'memory' | 'setup' | 'developer';
+export type ActiveTab = 'chat' | 'studio' | 'news' | 'memory' | 'setup' | 'beta' | 'developer';
 
 export type ResponseLength = 'concise' | 'balanced' | 'detailed';
 
@@ -734,3 +734,85 @@ export const DEFAULT_SETTINGS: CompanionSettings = {
   modelProvider: DEFAULT_MODEL_PROVIDERS.gemini,
   autonomousCuriosity: true,
 };
+
+export interface BetaInviteCode {
+  codeId: string;
+  label: string;
+  note?: string;
+  maxUses: number;
+  usedCount: number;
+  revoked: boolean;
+  revokedAt?: string | null;
+  expiresAt: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BetaUserAccess {
+  accessId: string;
+  accountKey: string;
+  profileId: string;
+  firebaseUid?: string;
+  email?: string;
+  displayName?: string;
+  codeId: string;
+  status: 'active' | 'revoked';
+  redeemedAt: string;
+  revokedAt?: string | null;
+  revokedReason?: string;
+}
+
+export interface BetaRedemptionEvent {
+  redemptionId: string;
+  codeId: string;
+  accessId: string;
+  accountKey: string;
+  profileId: string;
+  firebaseUid?: string;
+  email?: string;
+  displayName?: string;
+  redeemedAt: string;
+}
+
+export interface BetaFailedAttemptEvent {
+  id: string;
+  codeHint: string;
+  reason: string;
+  ipHash: string;
+  timestamp: string;
+}
+
+export interface BetaAnalyticsSummary {
+  inviteGateEnabled: boolean;
+  totalCodes: number;
+  activeCodes: number;
+  exhaustedCodes: number;
+  expiredCodes: number;
+  revokedCodes: number;
+  totalSeats: number;
+  redeemedSeats: number;
+  remainingActiveSeats: number;
+  totalRegisteredUsers: number;
+  activeUsers: number;
+  revokedUsers: number;
+  totalFailedAttempts: number;
+  activeLockouts: number;
+  conversionRatePercent: number;
+  recentRedemptions: BetaRedemptionEvent[];
+  recentFailures: BetaFailedAttemptEvent[];
+}
+
+export interface BetaStatusResponse {
+  inviteGateEnabled: boolean;
+  authorized: boolean;
+  isAdminUser?: boolean;
+  reason?: string;
+  access?: BetaUserAccess;
+  adminAuth: {
+    envConfigured: boolean;
+    claimed: boolean;
+    needsClaim: boolean;
+  };
+}
+

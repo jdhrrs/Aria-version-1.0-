@@ -45,6 +45,7 @@ import {
   generateViaLocalMusicProxy,
 } from './server/localMusicProxy';
 import {apiRateLimiter, createRateLimiter} from './server/rateLimiter';
+import {BetaInviteService} from './server/betaInvites';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -776,6 +777,7 @@ app.set('trust proxy', 1);
 const globalApiLimiter = createRateLimiter(120, 60 * 1000, 'api-global');
 const aiActionLimiter = createRateLimiter(30, 60 * 1000, 'api-ai');
 const proxyHealthLimiter = createRateLimiter(20, 60 * 1000, 'api-proxy');
+const searchRateLimiter = createRateLimiter(45, 60 * 1000, 'api-search');
 
 const chatJsonParser = express.json({limit: '6mb'});
 const defaultJsonParser = express.json({limit: '256kb'});
@@ -1134,7 +1136,7 @@ function parseCompanionReply(rawText: string) {
   return {reply: text, mood, newMemories, newKnowledge};
 }
 
-app.get('/api/news', async (req, res) => {
+app.get('/api/news', searchRateLimiter, async (req, res) => {
   try {
     const topicParam = typeof req.query.topic === 'string' ? req.query.topic.toLowerCase() : 'top';
     const topic: NewsTopic = isValidTopic(topicParam) ? topicParam : 'top';
@@ -1151,7 +1153,7 @@ app.get('/api/news', async (req, res) => {
   }
 });
 
-app.get('/api/search', async (req, res) => {
+app.get('/api/search', searchRateLimiter, async (req, res) => {
   try {
     const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!rawQuery) {
@@ -1175,7 +1177,7 @@ app.get('/api/sources', (_req, res) => {
   });
 });
 
-app.get('/api/sources/search', async (req, res) => {
+app.get('/api/sources/search', searchRateLimiter, async (req, res) => {
   try {
     const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!rawQuery) {
@@ -1630,7 +1632,7 @@ app.post('/api/studio/art', aiActionLimiter, async (req, res) => {
     }
 
     if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({error: 'Gemini API key is not configured on the server.'});
+      res.status(503).json({error: 'Studio artwork credentials are not configured on the server.'});
       return;
     }
 
@@ -1801,7 +1803,7 @@ app.post('/api/studio/vocals', aiActionLimiter, async (req, res) => {
       return;
     }
     if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({error: 'Gemini API key is not configured on the server.'});
+      res.status(503).json({error: 'Vocal studio credentials are not configured on the server.'});
       return;
     }
 
@@ -2418,7 +2420,7 @@ app.post('/api/chat', aiActionLimiter, async (req, res) => {
                   name: call.name,
                   is_error: true,
                   result: JSON.stringify({
-                    error: pageErr instanceof Error ? pageErr.message : 'Unable to read that webpage.',
+                    error: toSafeApiError(pageErr, 'Unable to read that webpage.'),
                   }),
                 };
               }
@@ -2732,6 +2734,415 @@ app.post('/api/tts-stream', aiActionLimiter, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Beta Invitation Access, Validation, Atomic Redemption & Admin Management
+// ---------------------------------------------------------------------------
+const betaInvites = new BetaInviteService(
+  process.env.BETA_STORE_PATH || path.resolve(__dirname, '.aria-data', 'beta-invites.json')
+);
+const betaPublicLimiter = createRateLimiter(20, 15 * 60 * 1000, 'api-beta-public');
+const betaAdminAuthLimiter = createRateLimiter(15, 15 * 60 * 1000, 'api-beta-admin-auth');
+const ADMIN_EMAILS = new Set(['okstateboy2015@gmail.com']);
+
+function loadFirebaseProjectId(): string {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {projectId?: string};
+      if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+        return parsed.projectId.trim();
+      }
+    }
+  } catch {
+    // Ignore missing/invalid config
+  }
+  return '';
+}
+
+let cachedGoogleCerts: {certs: Record<string, string>; expiresAt: number} | null = null;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  if (cachedGoogleCerts && Date.now() < cachedGoogleCerts.expiresAt) {
+    return cachedGoogleCerts.certs;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+      {signal: controller.signal}
+    );
+    if (!res.ok) {
+      throw new Error('Could not fetch public verification certificates.');
+    }
+    const cacheHeader = res.headers.get('cache-control') || '';
+    const maxAgeMatch = cacheHeader.match(/max-age=(\d+)/i);
+    const maxAgeMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 30 * 60 * 1000;
+    const certs = (await res.json()) as Record<string, string>;
+    cachedGoogleCerts = {
+      certs,
+      expiresAt: Date.now() + Math.max(60_000, maxAgeMs),
+    };
+    return certs;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface VerifiedFirebaseIdentity {
+  uid: string;
+  email?: string;
+  emailVerified: boolean;
+  name?: string;
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseIdentity | null> {
+  const projectId = loadFirebaseProjectId();
+  if (!projectId || !idToken) return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+
+  try {
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+    };
+
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      !payload.sub ||
+      !payload.exp ||
+      payload.exp <= nowSec ||
+      (payload.iat && payload.iat > nowSec + 300)
+    ) {
+      return null;
+    }
+
+    const certs = await getFirebasePublicCerts();
+    const certPem = certs[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    const valid = verifier.verify(certPem, Buffer.from(parts[2], 'base64url'));
+    if (!valid) return null;
+
+    return {
+      uid: payload.sub,
+      email: typeof payload.email === 'string' ? payload.email : undefined,
+      emailVerified: Boolean(payload.email_verified),
+      name: typeof payload.name === 'string' ? payload.name : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAdminActor(req: express.Request): Promise<string | null> {
+  const adminHeader = (req.get('x-aria-admin-token') || '').trim();
+  const authHeader = req.get('authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const candidate = adminHeader || bearer;
+  if (!candidate) return null;
+
+  const session = betaInvites.verifyAdminSessionToken(candidate);
+  if (session) return session.sub;
+
+  if (candidate.split('.').length === 3) {
+    const fb = await verifyFirebaseIdToken(candidate);
+    if (fb && fb.emailVerified && fb.email && ADMIN_EMAILS.has(fb.email.toLowerCase())) {
+      return fb.email;
+    }
+  }
+  return null;
+}
+
+async function requireBetaAdmin(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const actor = await resolveAdminActor(req);
+  if (!actor) {
+    res.status(401).json({error: 'Administrator authentication is required.'});
+    return;
+  }
+  res.locals.adminActor = actor;
+  next();
+}
+
+app.get('/api/beta/status', async (req, res) => {
+  try {
+    const betaToken = (req.get('x-aria-beta-token') || '').trim();
+    const firebaseToken = (req.get('x-firebase-id-token') || '').trim();
+    const profileId = typeof req.query.profileId === 'string' ? req.query.profileId : 'default';
+
+    let verifiedFb: VerifiedFirebaseIdentity | null = null;
+    if (firebaseToken) {
+      verifiedFb = await verifyFirebaseIdToken(firebaseToken);
+    }
+
+    const status = betaInvites.getAccessStatus({
+      betaToken,
+      firebaseUid: verifiedFb?.uid,
+      profileId,
+    });
+
+    const isAdminUser = Boolean(
+      verifiedFb &&
+        verifiedFb.emailVerified &&
+        verifiedFb.email &&
+        ADMIN_EMAILS.has(verifiedFb.email.toLowerCase())
+    );
+
+    const isRevokedAccess = status.access?.status === 'revoked';
+    const openPreviewAuthorized = !status.inviteGateEnabled && !isRevokedAccess;
+
+    res.json({
+      ...status,
+      authorized: status.authorized || isAdminUser || openPreviewAuthorized,
+      isAdminUser,
+      adminAuth: betaInvites.getAdminAuthMode(),
+    });
+  } catch {
+    res.status(500).json({error: 'Unable to verify beta access status right now.'});
+  }
+});
+
+app.post('/api/beta/validate', betaPublicLimiter, async (req, res) => {
+  try {
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const result = await betaInvites.validateInviteCode({code, ip});
+
+    if (result.status === 'locked' && result.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(result.retryAfterSeconds));
+      res.status(429).json(result);
+      return;
+    }
+
+    res.status(result.valid ? 200 : 400).json(result);
+  } catch {
+    res.status(500).json({valid: false, status: 'invalid', message: 'Unable to validate code right now.'});
+  }
+});
+
+app.post('/api/beta/redeem', betaPublicLimiter, async (req, res) => {
+  try {
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+    const profileId =
+      typeof req.body?.profileId === 'string' ? req.body.profileId.trim().slice(0, 64) : 'default';
+    const displayName =
+      typeof req.body?.displayName === 'string' ? req.body.displayName.trim().slice(0, 80) : undefined;
+    const firebaseToken =
+      typeof req.body?.firebaseIdToken === 'string'
+        ? req.body.firebaseIdToken.trim()
+        : (req.get('x-firebase-id-token') || '').trim();
+
+    let verifiedFb: VerifiedFirebaseIdentity | null = null;
+    if (firebaseToken) {
+      verifiedFb = await verifyFirebaseIdToken(firebaseToken);
+      if (!verifiedFb) {
+        res.status(401).json({ok: false, error: 'Google session could not be verified. Please sign in again.'});
+        return;
+      }
+    }
+
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const outcome = await betaInvites.redeemInviteCode({
+      code,
+      ip,
+      profileId,
+      firebaseUid: verifiedFb?.uid,
+      email: verifiedFb?.email,
+      displayName: displayName || verifiedFb?.name,
+    });
+
+    if (outcome.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(outcome.retryAfterSeconds));
+    }
+
+    if (!outcome.ok) {
+      res.status(outcome.httpStatus).json({ok: false, error: outcome.error});
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      betaToken: outcome.betaToken,
+      access: outcome.access,
+      remainingUses: outcome.remainingUses,
+    });
+  } catch {
+    res.status(500).json({ok: false, error: 'Unable to redeem invitation code right now.'});
+  }
+});
+
+app.post('/api/beta/associate', betaPublicLimiter, async (req, res) => {
+  try {
+    const betaToken =
+      (req.get('x-aria-beta-token') || '').trim() ||
+      (typeof req.body?.betaToken === 'string' ? req.body.betaToken.trim() : '');
+    const firebaseToken =
+      typeof req.body?.firebaseIdToken === 'string'
+        ? req.body.firebaseIdToken.trim()
+        : (req.get('x-firebase-id-token') || '').trim();
+    const profileId =
+      typeof req.body?.profileId === 'string' ? req.body.profileId.trim().slice(0, 64) : undefined;
+    const displayName =
+      typeof req.body?.displayName === 'string' ? req.body.displayName.trim().slice(0, 80) : undefined;
+
+    if (!betaToken) {
+      res.status(400).json({ok: false, error: 'Beta access token is required.'});
+      return;
+    }
+
+    let verifiedFb: VerifiedFirebaseIdentity | null = null;
+    if (firebaseToken) {
+      verifiedFb = await verifyFirebaseIdToken(firebaseToken);
+      if (!verifiedFb) {
+        res.status(401).json({ok: false, error: 'Could not verify Google account token.'});
+        return;
+      }
+    }
+
+    const updated = await betaInvites.associateAccountWithAccess({
+      betaToken,
+      profileId,
+      firebaseUid: verifiedFb?.uid,
+      email: verifiedFb?.email,
+      displayName: displayName || verifiedFb?.name,
+    });
+
+    if (!updated) {
+      res.status(404).json({ok: false, error: 'Active beta access record not found.'});
+      return;
+    }
+
+    res.json({ok: true, access: updated});
+  } catch {
+    res.status(500).json({ok: false, error: 'Unable to associate beta account right now.'});
+  }
+});
+
+app.post('/api/beta/admin/claim', betaAdminAuthLimiter, async (req, res) => {
+  try {
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const session = await betaInvites.claimAdminPasscode(passcode);
+    res.status(200).json({ok: true, ...session, adminAuth: betaInvites.getAdminAuthMode()});
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    const safeMsg = /Admin passcode/i.test(msg)
+      ? msg
+      : 'Unable to configure admin passcode right now.';
+    res.status(400).json({ok: false, error: safeMsg});
+  }
+});
+
+app.post('/api/beta/admin/login', betaAdminAuthLimiter, async (req, res) => {
+  try {
+    const firebaseToken =
+      typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
+    if (firebaseToken) {
+      const fb = await verifyFirebaseIdToken(firebaseToken);
+      if (fb && fb.emailVerified && fb.email && ADMIN_EMAILS.has(fb.email.toLowerCase())) {
+        const session = betaInvites.issueAdminSessionToken(fb.email);
+        res.json({ok: true, ...session, email: fb.email});
+        return;
+      }
+      res.status(403).json({ok: false, error: 'Signed-in Google account does not have beta admin access.'});
+      return;
+    }
+
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const session = betaInvites.loginWithPasscode(passcode);
+    if (!session) {
+      res.status(401).json({ok: false, error: 'Invalid administrator credentials.'});
+      return;
+    }
+    res.json({ok: true, ...session});
+  } catch {
+    res.status(500).json({ok: false, error: 'Unable to authenticate administrator right now.'});
+  }
+});
+
+app.get('/api/beta/admin/overview', requireBetaAdmin, (_req, res) => {
+  res.json(betaInvites.listAdminOverview());
+});
+
+app.post('/api/beta/admin/gate', requireBetaAdmin, async (req, res) => {
+  const enabled = Boolean(req.body?.enabled);
+  const result = await betaInvites.setInviteGateEnabled(enabled);
+  res.json({ok: true, ...result});
+});
+
+app.post('/api/beta/admin/codes', requireBetaAdmin, async (req, res) => {
+  try {
+    const {codeId, label, note, maxUses, expiresInDays, expiresAt} = req.body ?? {};
+    const created = await betaInvites.createInviteCode({
+      codeId: typeof codeId === 'string' ? codeId : undefined,
+      label: typeof label === 'string' ? label : undefined,
+      note: typeof note === 'string' ? note : undefined,
+      maxUses: maxUses !== undefined ? Number(maxUses) : 1,
+      expiresInDays: expiresInDays !== undefined ? Number(expiresInDays) : 14,
+      expiresAt: typeof expiresAt === 'string' ? expiresAt : undefined,
+      createdBy: String(res.locals.adminActor || 'admin'),
+    });
+    res.status(201).json({ok: true, code: created});
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    const isValidation =
+      /Invitation code|Max uses|Expiration|already exists/i.test(msg);
+    res.status(isValidation ? 400 : 500).json({
+      ok: false,
+      error: isValidation ? msg : 'Unable to generate invitation code right now.',
+    });
+  }
+});
+
+app.post('/api/beta/admin/codes/:codeId/revoke', requireBetaAdmin, async (req, res) => {
+  const revokeExistingUsers = Boolean(req.body?.revokeExistingUsers);
+  const updated = await betaInvites.revokeCode(String(req.params.codeId || ''), revokeExistingUsers);
+  if (!updated) {
+    res.status(404).json({ok: false, error: 'Invitation code not found.'});
+    return;
+  }
+  res.json({ok: true, code: updated});
+});
+
+app.post('/api/beta/admin/access/:accessId/revoke', requireBetaAdmin, async (req, res) => {
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+  const ok = await betaInvites.revokeUserAccess(String(req.params.accessId || ''), reason);
+  if (!ok) {
+    res.status(404).json({ok: false, error: 'Beta access record not found.'});
+    return;
+  }
+  res.json({ok: true});
+});
+
+app.post('/api/beta/admin/access/:accessId/restore', requireBetaAdmin, async (req, res) => {
+  const ok = await betaInvites.restoreUserAccess(String(req.params.accessId || ''));
+  if (!ok) {
+    res.status(404).json({ok: false, error: 'Beta access record not found.'});
+    return;
+  }
+  res.json({ok: true});
+});
+
 app.all('/api/*', (_req, res) => {
   res.status(404).json({error: 'API endpoint not found.'});
 });
@@ -2823,4 +3234,4 @@ if (!process.env.VITEST) {
   void startServer();
 }
 
-export {app};
+export {app, betaInvites};

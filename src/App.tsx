@@ -12,12 +12,15 @@ import {
   Cpu,
   Code2,
   Palette,
+  Ticket,
 } from 'lucide-react';
 import {QRCodeSVG} from 'qrcode.react';
+import {onAuthStateChanged, type User} from 'firebase/auth';
 import {
   ActiveTab,
   AutonomousStatus,
   AvatarMode,
+  BetaStatusResponse,
   ChatImageAttachment,
   ChatMessage,
   ChatMode,
@@ -46,17 +49,21 @@ import {MemoryPanel} from './components/MemoryPanel';
 import {SetupPanel} from './components/SetupPanel';
 import {DeveloperPanel} from './components/DeveloperPanel';
 import {StudioPanel} from './components/StudioPanel';
+import {BetaPanel} from './components/BetaPanel';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {useVoiceEngine} from './hooks/useVoiceEngine';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {soundEngine} from './lib/soundEffects';
 import {apiFetch} from './lib/apiClient';
+import {auth, testConnection} from './lib/firebase';
+import {fetchBetaStatus, type StoredBetaReceipt} from './lib/betaClient';
 import {
   createIsolatedProfile,
   loadProfileRegistry,
   migrateLegacyKeysToDefaultProfile,
   ProfileRegistry,
   readScopedJson,
+  scrubSettingsSecrets,
   switchIsolatedProfile,
   wipeAllAriaData,
   WipeReport,
@@ -70,10 +77,10 @@ function getInitialProfileRegistry(): ProfileRegistry {
 }
 
 function loadProfileSettings(profileId: string): CompanionSettings {
-  return {
+  return scrubSettingsSecrets({
     ...DEFAULT_SETTINGS,
     ...readScopedJson<Partial<CompanionSettings>>(profileId, 'settings', {}),
-  };
+  });
 }
 
 function useIsDesktop(): boolean {
@@ -171,11 +178,29 @@ export default function App() {
     readScopedJson<KnowledgeNote[]>(profileRegistry.activeProfileId, 'knowledge', [])
   );
 
+  const [initialInviteCode] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const raw = new URLSearchParams(window.location.search).get('invite') || '';
+    return raw.trim().toUpperCase().slice(0, 32);
+  });
+
+  const [betaReceipt, setBetaReceipt] = useState<StoredBetaReceipt | null>(() =>
+    readScopedJson<StoredBetaReceipt | null>(profileRegistry.activeProfileId, 'beta_access', null)
+  );
+  const [betaStatus, setBetaStatus] = useState<BetaStatusResponse | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseIdToken, setFirebaseIdToken] = useState<string | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+
   const [wipeNonce, setWipeNonce] = useState(0);
   const [wipeReport, setWipeReport] = useState<WipeReport | null>(null);
   const [newsPanelMode, setNewsPanelMode] = useState<PanelMode>('learn');
-  const [desktopTab, setDesktopTab] = useState<ActiveTab>('chat');
-  const [mobileView, setMobileView] = useState<'stage' | ActiveTab>('stage');
+  const [desktopTab, setDesktopTab] = useState<ActiveTab>(() =>
+    initialInviteCode ? 'beta' : 'chat'
+  );
+  const [mobileView, setMobileView] = useState<'stage' | ActiveTab>(() =>
+    initialInviteCode ? 'beta' : 'stage'
+  );
   const [activeMood, setActiveMood] = useState<Mood>('neutral');
   const [isThinking, setIsThinking] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -189,6 +214,54 @@ export default function App() {
   const lastAutonomousSyncRef = useRef<number>(0);
   const suppressPersistRef = useRef<boolean>(false);
   const hydratedProfileRef = useRef<string>(profileRegistry.activeProfileId);
+
+  const activeProfileLabel = useMemo(
+    () => profileRegistry.profiles.find((p) => p.id === activeProfileId)?.label || 'Default',
+    [activeProfileId, profileRegistry.profiles]
+  );
+
+  const handleSaveBetaReceipt = useCallback(
+    (receipt: StoredBetaReceipt | null) => {
+      setBetaReceipt(receipt);
+      writeScopedJson(activeProfileId, 'beta_access', receipt);
+    },
+    [activeProfileId]
+  );
+
+  const refreshBetaStatus = useCallback(async () => {
+    try {
+      const status = await fetchBetaStatus({
+        betaToken: betaReceipt?.betaToken,
+        firebaseIdToken: firebaseIdToken || undefined,
+        profileId: activeProfileId,
+      });
+      setBetaStatus(status);
+    } catch {
+      // Non-fatal while offline
+    }
+  }, [activeProfileId, betaReceipt?.betaToken, firebaseIdToken]);
+
+  useEffect(() => {
+    void testConnection();
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (user) {
+        try {
+          const token = await user.getIdToken();
+          setFirebaseIdToken(token);
+        } catch {
+          setFirebaseIdToken(null);
+        }
+      } else {
+        setFirebaseIdToken(null);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    void refreshBetaStatus();
+  }, [refreshBetaStatus]);
 
   const liveMobileUrl = useMemo(() => {
     if (typeof window === 'undefined') {
@@ -1141,7 +1214,7 @@ export default function App() {
   const handleExportBackup = useCallback(() => {
     const backup = {
       exportedAt: new Date().toISOString(),
-      settings,
+      settings: scrubSettingsSecrets(settings),
       memories,
       knowledgeNotes,
       messages,
@@ -1177,6 +1250,9 @@ export default function App() {
     setTechMessages(readScopedJson<ChatMessage[]>(targetProfileId, 'tech_messages', []));
     setMemories(readScopedJson<StructuredMemory[]>(targetProfileId, 'memories', []));
     setKnowledgeNotes(readScopedJson<KnowledgeNote[]>(targetProfileId, 'knowledge', []));
+    setBetaReceipt(
+      readScopedJson<StoredBetaReceipt | null>(targetProfileId, 'beta_access', null)
+    );
     setChatMode(
       studyPrefs.mode === 'study' || studyPrefs.mode === 'tech' ? studyPrefs.mode : 'companion'
     );
@@ -1254,11 +1330,24 @@ export default function App() {
       prev ? {...prev, totalLessons: 0, totalEvaluations: 0, recentLessons: []} : null
     );
 
+    setBetaReceipt(null);
+    setAdminToken(null);
+
     const report = await wipeAllAriaData({includeServerIndexes: true});
-    setProfileRegistry(loadProfileRegistry());
+    const nextRegistry = loadProfileRegistry();
+    setProfileRegistry(nextRegistry);
     setWipeNonce((n) => n + 1);
     setWipeReport(report);
-  }, [voice]);
+    try {
+      const status = await fetchBetaStatus({
+        firebaseIdToken: firebaseIdToken || undefined,
+        profileId: nextRegistry.activeProfileId,
+      });
+      setBetaStatus(status);
+    } catch {
+      // Non-fatal while offline
+    }
+  }, [firebaseIdToken, voice]);
 
   const handleReplayLast = useCallback(() => {
     if (latestAssistantMessage) {
@@ -1283,6 +1372,7 @@ export default function App() {
               {id: 'news', label: 'Learn & Train'},
               {id: 'memory', label: 'Memory'},
               {id: 'setup', label: 'Setup'},
+              {id: 'beta', label: 'Beta'},
               {id: 'developer', label: 'Developer'},
             ] as const
           ).map((tab) => {
@@ -1473,6 +1563,23 @@ export default function App() {
                   onSetAvatarMode={handleToggleAvatarMode}
                 />
               )}
+              {desktopTab === 'beta' && (
+                <BetaPanel
+                  companionName={settings.name || 'Aria'}
+                  activeProfileId={activeProfileId}
+                  activeProfileLabel={activeProfileLabel}
+                  avatarMode={settings.avatarMode}
+                  firebaseUser={firebaseUser}
+                  firebaseIdToken={firebaseIdToken}
+                  betaReceipt={betaReceipt}
+                  betaStatus={betaStatus}
+                  adminToken={adminToken}
+                  initialInviteCode={initialInviteCode}
+                  onSaveReceipt={handleSaveBetaReceipt}
+                  onSetAdminToken={setAdminToken}
+                  onRefreshStatus={refreshBetaStatus}
+                />
+              )}
               {desktopTab === 'developer' && (
                 <DeveloperPanel companionName={settings.name || 'Aria'} />
               )}
@@ -1618,6 +1725,26 @@ export default function App() {
               </div>
             )}
 
+            {mobileView === 'beta' && (
+              <div className="min-h-0 flex-1 bg-[#0e1118]">
+                <BetaPanel
+                  companionName={settings.name || 'Aria'}
+                  activeProfileId={activeProfileId}
+                  activeProfileLabel={activeProfileLabel}
+                  avatarMode={settings.avatarMode}
+                  firebaseUser={firebaseUser}
+                  firebaseIdToken={firebaseIdToken}
+                  betaReceipt={betaReceipt}
+                  betaStatus={betaStatus}
+                  adminToken={adminToken}
+                  initialInviteCode={initialInviteCode}
+                  onSaveReceipt={handleSaveBetaReceipt}
+                  onSetAdminToken={setAdminToken}
+                  onRefreshStatus={refreshBetaStatus}
+                />
+              </div>
+            )}
+
             {mobileView === 'developer' && (
               <div className="min-h-0 flex-1 bg-[#0e1118]">
                 <DeveloperPanel companionName={settings.name || 'Aria'} />
@@ -1630,7 +1757,7 @@ export default function App() {
       {/* Mobile bottom thumb-zone tab bar */}
       <nav
         aria-label="Primary mobile navigation"
-        className="grid shrink-0 grid-cols-7 border-t border-white/[0.08] bg-[#0c0f15]/95 pb-safe backdrop-blur-md lg:hidden"
+        className="grid shrink-0 grid-cols-8 border-t border-white/[0.08] bg-[#0c0f15]/95 pb-safe backdrop-blur-md lg:hidden"
       >
         {(
           [
@@ -1640,6 +1767,7 @@ export default function App() {
             {id: 'news', label: 'Learn', Icon: Newspaper},
             {id: 'memory', label: 'Memory', Icon: Brain},
             {id: 'setup', label: 'Setup', Icon: Smartphone},
+            {id: 'beta', label: 'Beta', Icon: Ticket},
             {id: 'developer', label: 'Dev', Icon: Code2},
           ] as const
         ).map(({id, label, Icon}) => {
@@ -1659,6 +1787,37 @@ export default function App() {
           );
         })}
       </nav>
+
+      {/* Invite-Only Beta Gate Overlay (when enforcement is active and visitor is unverified) */}
+      {betaStatus?.inviteGateEnabled && !betaStatus.authorized && !adminToken && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Private beta invitation onboarding"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#07090d]/95 p-4 backdrop-blur-md"
+        >
+          <BetaPanel
+            gateMode
+            companionName={settings.name || 'Aria'}
+            activeProfileId={activeProfileId}
+            activeProfileLabel={activeProfileLabel}
+            avatarMode={settings.avatarMode}
+            firebaseUser={firebaseUser}
+            firebaseIdToken={firebaseIdToken}
+            betaReceipt={betaReceipt}
+            betaStatus={betaStatus}
+            adminToken={adminToken}
+            initialInviteCode={initialInviteCode}
+            onSaveReceipt={handleSaveBetaReceipt}
+            onSetAdminToken={setAdminToken}
+            onRefreshStatus={refreshBetaStatus}
+            onDismissGate={() => {
+              setDesktopTab('chat');
+              setMobileView('stage');
+            }}
+          />
+        </div>
+      )}
 
       {/* One-click Phone QR Modal */}
       {qrOpen && (

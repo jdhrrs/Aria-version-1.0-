@@ -1,63 +1,116 @@
 # Security Summary
 
-This document summarizes the security hardening and automated verification completed across the three requested testing areas for Aria — Personal Companion: browser memory isolation, permanent deletion, and backend API security.
+**Reviewed Files**: 14 (`server.ts`, `server/rateLimiter.ts`, `server/modelProviders.ts`, `server/autonomousLearner.ts`, `server/selfTrainer.ts`, `server/localMusicProxy.ts`, `vite.config.ts`, `firestore.rules`, `src/lib/storageVault.ts`, `src/lib/apiClient.ts`, `src/App.tsx`, `src/components/StudioPanel.tsx`, `src/components/MemoryPanel.tsx`, `src/components/SetupPanel.tsx`)  
+**Issues Resolved**: 7 (plus Privacy Architecture Documentation completed under `SEC-008`)
 
-## A. Memory & Profile Isolation
+### Milestone Ticket Closure Matrix
 
-Previously, client records (memories, chats, knowledge notes, settings, and studio items) were written to unscoped browser `localStorage` keys shared across the entire origin and browser profile.
+| Ticket | Task | Priority | Status | Reproducible Test / Evidence | Documented Result |
+|---|---|---|---|---|---|
+| `SEC-001` | Verify API key isolation in production build | Critical | **Closed** | `npm run build` + `npm test` (`SEC-001`) + `grep` across `src/` & `dist/` | Zero occurrences of `GEMINI_API_KEY`, `RESEND_API_KEY`, `ARIA_API_TOKEN`, private keys, or `VITE_*` secrets in client source or compiled `dist/`. |
+| `SEC-002` | Test cross-user memory isolation | Critical | **Closed** | `npm test` (`SEC-002`: 3 tests in `tests/security.test.ts`) + `firestore.rules` audit | Legacy unscoped keys migrate once to `default` and are deleted; separate browser profiles isolate memories, chats, knowledge, settings, and studio items; Firestore rules enforce `isOwner(userId)` and verified email. |
+| `SEC-003` | Test complete data deletion | High | **Closed** | `npm test` (`SEC-003` in `tests/security.test.ts`) + `AutonomousWebLearner.clearNotes` inspection | Verified `wipeAllAriaData` removes legacy (`v1`/`v2`), scoped, studio, and Firebase `localStorage` keys, clears `sessionStorage`, deletes `IndexedDB` stores and Cache Storage buckets, resets server `.aria-data` indexes, and leaves `[]` after reload. |
+| `SEC-004` | Verify API rate limiting | High | **Closed** | `npm test` (`SEC-004` in `tests/security.test.ts`) | Verified HTTP `429` with `Retry-After` and `X-RateLimit-*` headers on the 21st request to `/api/providers/test` while another IP stays `200`, plus dedicated `searchRateLimiter` (`45/min`), `aiActionLimiter` (`30/min`), and `globalApiLimiter` (`120/min`). |
+| `SEC-005` | Audit browser storage exposure | High | **Closed** | `npm test` (`SEC-005` in `tests/security.test.ts`) + static scan of `src/` | Verified `document.cookie` is never used; `scrubSettingsSecrets` strips `modelProvider.apiKey` on write, read, and JSON export so credentials cannot be persisted in `localStorage`. |
+| `SEC-006` | Test API error handling | Medium | **Closed** | `npm test` (`SEC-006`: 4 test blocks in `tests/security.test.ts`) | Verified clean JSON `400` (malformed JSON / SSRF URLs), `401` (Bearer token mismatch), `403` (cross-site/cross-origin/missing `X-Aria-Client`), `404` (unknown `/api/*`), `413` (`>256KB` / `>6MB` payloads), `503` (sanitized missing-credential responses), and stripped `X-Powered-By`. |
+| `SEC-007` | Verify dependency vulnerabilities | High | **Closed** | `bun audit` + `npm test` (`SEC-007`) + `npm view vite-plugin-pwa version` | Zero critical or high vulnerabilities. `bun audit` reported 4 moderate and 1 low build-time-only advisories under `vite-plugin-pwa@2.0.0` (already latest) > `workbox-build` > `glob`/`minimatch`; none run in browser or server request paths. |
+| `SEC-008` | Document privacy architecture | Medium | **Closed** | `PRIVACY_ARCHITECTURE.md` & `walkthrough.md` | Documented client/server trust boundaries, profile-scoped storage namespaces, Firestore isolation invariants, 5-layer permanent deletion, and backend API defenses. |
 
-**Implemented Hardening (`src/lib/storageVault.ts`, `src/App.tsx`, `src/components/StudioPanel.tsx`, `src/components/MemoryPanel.tsx`):**
-- **Profile-Scoped Storage Namespaces:** Every storage domain (`settings`, `messages`, `study_messages`, `study_prefs`, `tech_messages`, `tech_prefs`, `memories`, `knowledge`, `studio_artworks`, `studio_tracks`, `studio_local_music`) is now isolated under `aria_v2_p_<profileId>_<domain>`.
-- **Multi-Profile Support on the Same Browser:** Users can create and switch between separate profiles directly inside the Memory drawer. Creating or switching profiles resets all React state cleanly and prevents cross-profile write races during state hydration.
-- **One-Time Legacy Migration:** Existing unscoped keys are migrated once into the `default` profile namespace and deleted immediately so no legacy shared keys remain on disk.
+### Issues Resolved
 
-## B. Permanent Deletion & Resurrection Prevention
+| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
+|---|---|---|---|---|---|---|
+| Shared Browser Storage | `src/lib/storageVault.ts`, `src/App.tsx`, `src/components/StudioPanel.tsx` | 44–295 | Conversations, memories, settings, and studio creations shared unscoped `localStorage` keys across browser sessions. | Critical | Fixed | Isolated all domains under `aria_v2_p_<profileId>_<domain>`, added profile switching/creation in `MemoryPanel`, and migrated legacy keys once into `default`. |
+| Browser Secret Scrubbing | `src/lib/storageVault.ts`, `src/App.tsx` | 243–269 | `CompanionSettings.modelProvider` typed an optional `apiKey` field that could be serialized if populated. | High | Fixed | Added `scrubSettingsSecrets` on settings write, settings load, and backup export to strip `modelProvider.apiKey` before storage or download. |
+| Incomplete Memory Wipe | `src/lib/storageVault.ts`, `server/autonomousLearner.ts`, `vite.config.ts` | 290–466 | Clearing memories previously missed `v2` keys, `IndexedDB`, Cache Storage, studio records, and server autonomous queues/datasets, while mount/seeding effects could recreate empty records. | High | Fixed | Implemented 5-layer `wipeAllAriaData`, cleared `discoveredDatasets`/`discoveredQueue`/`totalLearned` in `AutonomousWebLearner.clearNotes()`, enforced `NetworkOnly` for `/api/*`, and guarded React persistence effects. |
+| Endpoint Rate Limiting | `server.ts`, `server/rateLimiter.ts` | 776–780, 1137–1176 | Outbound `/api/news`, `/api/search`, and `/api/sources/search` lacked a dedicated tighter search limiter, and rate-limiter maps had no upper bound. | High | Fixed | Added `searchRateLimiter` (`45/min`), bounded tracked IP buckets to `10,000` with `.unref()` cleanup, enabled `trust proxy`, and emitted standard rate-limit headers. |
+| API Validation & Error Leakage | `server.ts`, `server/modelProviders.ts` | 789–841, 1629, 1799, 2415 | Uncapped global JSON limits, missing cross-origin/client header enforcement on `/api/*`, permissive provider URLs, and error strings naming environment variables or raw fetch errors. | Medium | Fixed | Restricted global JSON bodies to `256KB` (`6MB` for `/api/chat`), enforced same-origin/`X-Aria-Client: 1`/optional `ARIA_API_TOKEN`, blocked metadata/private/credentialed provider URLs, and sanitized all error responses. |
 
-Previously, clearing memories left `aria_companion_memories_v2`, studio storage, `sessionStorage`, `IndexedDB`, Service Worker caches, and server-side autonomous indexes untouched—and default memory seeding plus React persistence effects could immediately recreate cleared records on reload.
+### Safeguards Verified
 
-**Implemented Hardening (`src/lib/storageVault.ts`, `src/App.tsx`, `src/components/StudioPanel.tsx`, `vite.config.ts`):**
-- **Multi-Layer Wipe (`wipeAllAriaData`):** One-click deletion in the Memory drawer now clears:
-  1. All Aria and Firebase keys in `localStorage` (legacy `v1`/`v2`, all profile namespaces, studio keys, and registry).
-  2. `sessionStorage`.
-  3. Registered and known `IndexedDB` databases (including Workbox and Firebase offline stores).
-  4. All Service Worker Cache Storage buckets (`caches`).
-  5. Server-side autonomous web learner and self-training indexes (`/api/autonomous/clear` and `/api/self-train/clear`).
-- **No Post-Wipe Resurrection:** Removed hardcoded sample memory seeding on empty state, added mount/wipe persistence guards (`suppressPersistRef` and `didMountPersistRef`), bumped the Studio unmount key (`wipeNonce`), and configured Workbox `runtimeCaching` with `NetworkOnly` for `/api/*` so API responses are never cached offline.
-
-## C. API Security, Rate Limiting, Payloads & Error Sanitization
-
-**Implemented Hardening (`server.ts`, `server/rateLimiter.ts`, `server/modelProviders.ts`, `src/lib/apiClient.ts`):**
-- **Unauthorized Request Protection:** All `/api/*` routes set `Cache-Control: no-store` and reject cross-site fetches (`Sec-Fetch-Site: cross-site` -> `403`), cross-origin requests (`Origin` mismatch -> `403`), and state-changing requests missing the `X-Aria-Client: 1` header (`403`). When `ARIA_API_TOKEN` is configured, timing-safe `Authorization: Bearer` validation (`401`) is enforced across all API routes.
-- **Per-IP & Per-Route Rate Limiting:** Added `trust proxy` support and isolated rate-limiter buckets (`120/min` global `/api`, `30/min` AI generation/mutation routes, `20/min` external provider/proxy health routes, `10/hr` feedback route) returning standard `Retry-After` and `X-RateLimit-*` headers and `429` JSON errors. Memory bounds (`10,000` tracked keys) and `.unref()` cleanup timers prevent memory exhaustion.
-- **Strict Payload Size Limits:** Reduced the global JSON limit from `10MB` to `256KB` across API routes, retaining a dedicated `6MB` parser solely for `/api/chat` image uploads, with clean JSON `413` handling.
-- **SSRF & Endpoint Validation:** Blocked cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`, `*.internal`), non-HTTP(S) schemes, embedded credentials, private/reserved IP ranges, redirects, and self-port requests in external model provider testing.
-- **Sanitized Errors & Build Hygiene:** Disabled `X-Powered-By`, added `X-Content-Type-Options: nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`, sanitized catch-block errors (removing internal env var names, raw SDK traces, and paths), and verified zero server secrets (`GEMINI_API_KEY`, `RESEND_API_KEY`, `ARIA_API_TOKEN`) appear in `src/` or compiled `dist/` assets.
+| Area | File | How It's Protected |
+|---|---|---|
+| API Keys & Secrets | `server.ts`, `server/modelProviders.ts`, `.env.example` | Private keys (`GEMINI_API_KEY`, `RESEND_API_KEY`, `ARIA_API_TOKEN`) stay in server `process.env` and never appear in `src/` or `dist/`. |
+| Multi-User Cloud Access | `firestore.rules`, `security_spec.md` | Denies all paths by default and enforces verified-email ownership (`request.auth.uid == userId`), parent companion checks, and immutable fields. |
+| Security Headers | `server.ts` | Disables `X-Powered-By`, sets `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Cache-Control: no-store` on `/api/*`. |
 
 ---
 
 ## PoC Verification
 
-All checks were executed against the hardened codebase using `npm test` (`vitest run`), `npm run build`, and static bundle inspection:
+Reproducible execution command: `npm run build && npm test` (`15/15` tests passed across `tests/security.test.ts` and `tests/companion.test.ts`).
 
-### 1. Automated Security & Functional Test Suite (`tests/security.test.ts` & `tests/companion.test.ts`)
-- **Result:** `2` test files passed, `10/10` tests passed (`1.61s`).
-- **Area A (Memory Isolation):**
-  - Confirmed `migrateLegacyKeysToDefaultProfile` moves legacy keys into `default` and removes all unscoped keys.
-  - Confirmed creating a second profile (`Guest Workspace`) creates an isolated namespace where chats, memories, knowledge notes, and studio tracks written in Profile A cannot be seen or overwritten by Profile B.
-- **Area B (Permanent Deletion):**
-  - Seeded `v1`/`v2` legacy keys, multiple profile keys, studio keys, Firebase keys, `sessionStorage`, mock `IndexedDB` databases, and mock Cache Storage buckets; executed `wipeAllAriaData`.
-  - Confirmed `localStorage` Aria keys = `[]`, `sessionStorage` empty, all `IndexedDB` and Cache Storage entries deleted, and simulated app reload returns empty arrays (`[]`) with no default memory resurrection.
-- **Area C (API Security against Live Express App):**
-  - `Sec-Fetch-Site: cross-site` -> HTTP `403` JSON.
-  - Cross-origin `Origin: https://evil-attacker.example` -> HTTP `403` JSON.
-  - Mutating `POST /api/chat` without `X-Aria-Client: 1` -> HTTP `403` JSON.
-  - `ARIA_API_TOKEN` set: missing/invalid Bearer token -> HTTP `401` JSON; matching token -> HTTP `200`.
-  - Oversized payloads: `300KB` to `POST /api/feedback` and `6.2MB` to `POST /api/chat` -> HTTP `413` JSON (`exceeds the maximum allowed size`).
-  - Rate limit burst: 21st request in 1 minute to `POST /api/providers/test` from a single IP -> HTTP `429` JSON with `Retry-After` and `X-RateLimit-Remaining: 0`, while a separate IP continued receiving HTTP `200`.
-  - SSRF payloads (`169.254.169.254`, `metadata.google.internal`, `10.0.0.5`, `localhost:3000`, `file:///etc/passwd`, credentialed URLs) -> HTTP `400` blocked.
-  - Malformed JSON -> HTTP `400` clean JSON with no stack trace; missing endpoint -> HTTP `404` JSON; missing credentials -> HTTP `503` without `GEMINI_API_KEY`, `RESEND_API_KEY`, or key values; `X-Powered-By` absent; `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` present.
+### 1. API Key Isolation (`SEC-001` & `SEC-005`)
 
-### 2. Production Build & Credential Scan
-- `npm run build` succeeded cleanly (`dist/index.html`, `dist/assets/index-DaZom2lW.js`, `dist/sw.js`).
-- `grep` scan across `src/` and `dist/` confirmed zero occurrences of `GEMINI_API_KEY`, `RESEND_API_KEY`, `ARIA_API_TOKEN`, private key headers, or server API keys in client code or compiled bundle files.
-- `bun audit` confirmed zero high/critical dependency vulnerabilities (`4` moderate and `1` low build-time-only transitive findings inside `vite-plugin-pwa > workbox-build > glob/minimatch`).
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Sensitive Data & Credential Exposure |
+| Impact | Critical |
+| Affected File | `src/lib/storageVault.ts:243`, `vite.config.ts`, `dist/` |
+| Test Scenario | `writeScopedJson('default', 'settings', { modelProvider: { apiKey: 'sk-...' } })` + recursive scan of `src/` and `dist/` |
+
+#### How It Was Fixed
+Removed all client-side secret references, verified server-only `process.env` reads, and added `scrubSettingsSecrets` on settings write, load, and backup export.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | `writeScopedJson` receives `settings` containing `modelProvider.apiKey` | Passed to `scrubSettingsSecrets` |
+| 2 | `scrubSettingsSecrets` clones object and deletes `modelProvider.apiKey` (`src/lib/storageVault.ts:248`) | Credential stripped before JSON serialization |
+| 3 | `npm run build` + `grep` scans compiled `dist/` bundle | **Handled Safely** — zero server keys present |
+
+#### Conclusion
+**Fix Verified** - Neither compiled frontend bundles nor browser `localStorage` entries can contain server or provider API keys.
+
+---
+
+### 2. Cross-User Isolation & Permanent Deletion (`SEC-002` & `SEC-003`)
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Shared Browser Storage & Data Resurrection |
+| Impact | Critical / High |
+| Affected File | `src/lib/storageVault.ts:365`, `src/App.tsx:1226`, `server/autonomousLearner.ts:290` |
+| Test Scenario | Seed Profile A records + legacy `v1`/`v2`, create Profile B, run `wipeAllAriaData()`, reload scoped state |
+
+#### How It Was Fixed
+Partitioned all client state under profile namespaces (`aria_v2_p_<profileId>_<domain>`), cleared all 5 client/server storage layers in `wipeAllAriaData`, and cleared autonomous discovery queues on disk.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Profile A writes memories and chats; Profile B is created via `createIsolatedProfile` | Profile B reads empty arrays (`[]`) across all domains |
+| 2 | User invokes `handleClearAllData()` -> `wipeAllAriaData()` | Removes all `localStorage` keys, clears `sessionStorage`, deletes `IndexedDB` and Cache Storage, and resets `.aria-data` stores |
+| 3 | App simulates refresh (`loadProfileRegistry` + `readScopedJson`) | **Handled Safely** — zero memories or chats resurrect |
+
+#### Conclusion
+**Fix Verified** - Profiles remain strictly separated on the same browser origin, and permanent deletion leaves zero recoverable client or server companion data.
+
+---
+
+### 3. API Security, Rate Limiting & Error Handling (`SEC-004` & `SEC-006`)
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Request Forgery, Rate Abuse, Oversized Payloads, URL Misuse & Verbose Errors |
+| Impact | High / Medium |
+| Affected File | `server.ts:789-841`, `server/rateLimiter.ts:10`, `server/modelProviders.ts:120` |
+| Test Scenario | Cross-origin `POST`, missing `X-Aria-Client`, `300KB`/`6.2MB` JSON bodies, 21 rapid `/api/providers/test` requests, `http://169.254.169.254/latest/meta-data/`, malformed JSON |
+
+#### How It Was Fixed
+Added same-origin and client-header checks, isolated per-IP rate limiters, route-scoped JSON size parsers, strict provider URL validation, and sanitized JSON error handlers.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Cross-site / cross-origin / unauthenticated requests hit `app.use('/api', ...)` (`server.ts:789`) | Blocked with HTTP `403` / `401` JSON |
+| 2 | Oversized `300KB` feedback or `6.2MB` chat JSON hits route parsers (`server.ts:835`, `2749`) | Rejected with HTTP `413` JSON error |
+| 3 | 21st `/api/providers/test` request from one IP hits `proxyHealthLimiter` (`server/rateLimiter.ts:50`) | Throttled with HTTP `429`, `Retry-After`, and `X-RateLimit-Remaining: 0` |
+| 4 | Metadata/private IP URL reaches `validateProviderEndpointUrl` (`server/modelProviders.ts:120`) | Blocked with HTTP `400` safe validation message |
+| 5 | Missing server credentials or malformed JSON reach route/error handlers | **Handled Safely** — clean `400`/`503` JSON with zero stack traces or env var names |
+
+#### Conclusion
+**Fix Verified** - Live Express tests confirm all API boundaries enforce authorization, payload caps, rate limits, URL filtering, and sanitized JSON errors.

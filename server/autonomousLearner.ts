@@ -289,6 +289,12 @@ export class AutonomousWebLearner {
 
   public clearNotes(): void {
     this.state.notes = [];
+    this.state.discoveredDatasets = [];
+    this.state.discoveredQueue = [];
+    this.state.totalLearned = 0;
+    this.state.cursorIndex = 0;
+    this.state.lastRunAt = null;
+    this.lastError = null;
     saveState(this.state);
   }
 
