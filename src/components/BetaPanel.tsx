@@ -49,10 +49,6 @@ import {
   signInWithGooglePopup,
   signOutFirebase,
   syncInviteCodeToFirestore,
-  updateFirestoreUserDisplayName,
-  verifyCrossUserAccessDenied,
-  verifyOwnFirestoreOwnership,
-  type FirestoreUserProfile,
 } from '../lib/firebaseBeta';
 
 interface BetaPanelProps {
@@ -60,10 +56,8 @@ interface BetaPanelProps {
   activeProfileId: string;
   activeProfileLabel: string;
   avatarMode: AvatarMode;
-  authReady: boolean;
   firebaseUser: User | null;
   firebaseIdToken: string | null;
-  firestoreProfile: FirestoreUserProfile | null;
   betaReceipt: StoredBetaReceipt | null;
   betaStatus: BetaStatusResponse | null;
   adminToken: string | null;
@@ -71,7 +65,6 @@ interface BetaPanelProps {
   gateMode?: boolean;
   onSaveReceipt: (receipt: StoredBetaReceipt | null) => void;
   onSetAdminToken: (token: string | null) => void;
-  onUpdateFirestoreProfile: (profile: FirestoreUserProfile | null) => void;
   onRefreshStatus: () => Promise<void>;
   onDismissGate?: () => void;
 }
@@ -132,10 +125,8 @@ export function BetaPanel({
   activeProfileId,
   activeProfileLabel,
   avatarMode,
-  authReady,
   firebaseUser,
   firebaseIdToken,
-  firestoreProfile,
   betaReceipt,
   betaStatus,
   adminToken,
@@ -143,22 +134,13 @@ export function BetaPanel({
   gateMode = false,
   onSaveReceipt,
   onSetAdminToken,
-  onUpdateFirestoreProfile,
   onRefreshStatus,
   onDismissGate,
 }: BetaPanelProps) {
   const [inviteInput, setInviteInput] = useState(initialInviteCode);
   const [displayNameInput, setDisplayNameInput] = useState(
-    () => firestoreProfile?.displayName || firebaseUser?.displayName || ''
+    () => firebaseUser?.displayName || ''
   );
-  const [savingCloudName, setSavingCloudName] = useState(false);
-  const [ownershipOpen, setOwnershipOpen] = useState(false);
-  const [ownershipBusy, setOwnershipBusy] = useState(false);
-  const [ownershipCheckResult, setOwnershipCheckResult] = useState<{
-    ownCheck?: string;
-    crossUserCheck?: string;
-    ok: boolean;
-  } | null>(null);
   const [checkingCode, setCheckingCode] = useState(false);
   const [redeeming, setRedeeming] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
@@ -213,12 +195,10 @@ export function BetaPanel({
   }, [initialInviteCode, inviteInput]);
 
   useEffect(() => {
-    if (firestoreProfile?.displayName) {
-      setDisplayNameInput(firestoreProfile.displayName);
-    } else if (firebaseUser?.displayName && !displayNameInput) {
+    if (firebaseUser?.displayName && !displayNameInput) {
       setDisplayNameInput(firebaseUser.displayName);
     }
-  }, [firestoreProfile?.displayName, firebaseUser?.displayName]);
+  }, [firebaseUser?.displayName, displayNameInput]);
 
   useEffect(() => {
     if (betaStatus) {
@@ -300,76 +280,11 @@ export function BetaPanel({
 
   const handleGoogleSignOut = async () => {
     setAuthBusy(true);
-    setOwnershipCheckResult(null);
     try {
       await signOutFirebase();
-      onSetAdminToken(null);
-      onUpdateFirestoreProfile(null);
-      setCodes([]);
-      setUsers([]);
-      setAnalytics(null);
       await onRefreshStatus();
     } finally {
       setAuthBusy(false);
-    }
-  };
-
-  const handleSaveCloudDisplayName = async () => {
-    if (!firebaseUser) return;
-    setSavingCloudName(true);
-    setRedeemFeedback(null);
-    try {
-      const updated = await updateFirestoreUserDisplayName(
-        firebaseUser,
-        displayNameInput || firebaseUser.displayName || 'Aria Member',
-        avatarMode
-      );
-      onUpdateFirestoreProfile(updated);
-      setRedeemFeedback({
-        type: 'success',
-        text: `Saved cloud profile "${updated.displayName}" for UID ${updated.uid}.`,
-      });
-    } catch (err) {
-      setRedeemFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to save Firestore profile.',
-      });
-    } finally {
-      setSavingCloudName(false);
-    }
-  };
-
-  const handleRunOwnershipCheck = async () => {
-    setOwnershipBusy(true);
-    setOwnershipCheckResult(null);
-    try {
-      const crossUser = await verifyCrossUserAccessDenied('sprint1-unauthorized-uid-check');
-      if (!firebaseUser) {
-        setOwnershipCheckResult({
-          ownCheck: 'Signed out: Firestore private user read denied as expected.',
-          crossUserCheck: crossUser.message,
-          ok: crossUser.deniedAsExpected,
-        });
-        return;
-      }
-
-      const own = await verifyOwnFirestoreOwnership(firebaseUser, avatarMode);
-      setOwnershipCheckResult({
-        ownCheck: own.ok
-          ? `Own read & write succeeded for /users/${own.uid} (private contact match: ${
-              own.privateEmailMatched ? 'yes' : 'no'
-            }).`
-          : 'Own profile ownership check did not match.',
-        crossUserCheck: crossUser.message,
-        ok: own.ok && crossUser.deniedAsExpected,
-      });
-    } catch (err) {
-      setOwnershipCheckResult({
-        ownCheck: err instanceof Error ? err.message : 'Ownership check failed.',
-        ok: false,
-      });
-    } finally {
-      setOwnershipBusy(false);
     }
   };
 
@@ -717,150 +632,64 @@ export function BetaPanel({
         </div>
 
         {/* Google Auth Link Row */}
-        <div className="mt-3 rounded-lg border border-white/[0.07] bg-[#0e1118] px-3 py-2.5">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0e1118] px-3 py-2.5">
           {firebaseUser ? (
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#f3f1ec]">
-                    <UserCheck className="h-3.5 w-3.5 text-emerald-400" />
-                    <span className="truncate">
-                      {firebaseUser.email || firebaseUser.displayName}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-[#8d93a1]">
-                    {firebaseUser.emailVerified ? 'Google identity verified' : 'Email unverified'}
-                    {betaStatus?.isAdminUser ? ' · Beta Admin' : ''}
-                    {firestoreProfile ? ' · Cloud Profile Synced' : ''}
-                  </p>
-                  <div className="mt-1 flex items-center gap-1.5 font-mono text-[10px] text-[#8d93a1]">
-                    <span>UID: {firebaseUser.uid}</span>
+            <>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[#f3f1ec]">
+                  <UserCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="truncate">{firebaseUser.email || firebaseUser.displayName}</span>
+                </div>
+                <p className="text-[11px] text-[#8d93a1]">
+                  Google identity verified
+                  {betaStatus?.isAdminUser ? ' · Beta Admin' : ''}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {betaReceipt?.betaToken &&
+                  activeAccess?.firebaseUid !== firebaseUser.uid && (
                     <button
                       type="button"
-                      onClick={() => void copyText('uid', firebaseUser.uid)}
-                      title="Copy Firebase UID"
-                      className="rounded border border-white/10 p-0.5 text-[#8d93a1] transition hover:text-[#f3f1ec]"
+                      disabled={associating}
+                      onClick={() => void handleLinkCurrentAccount()}
+                      className="rounded-lg border border-[#e2a66e]/40 bg-[#e2a66e]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#f5d5aa] transition hover:bg-[#e2a66e]/25 disabled:opacity-50"
                     >
-                      {copiedId === 'uid' ? (
-                        <Check className="h-2.5 w-2.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-2.5 w-2.5" />
-                      )}
+                      {associating ? 'Linking...' : 'Link Pass to Account'}
                     </button>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  {betaReceipt?.betaToken &&
-                    activeAccess?.firebaseUid !== firebaseUser.uid && (
-                      <button
-                        type="button"
-                        disabled={associating}
-                        onClick={() => void handleLinkCurrentAccount()}
-                        className="rounded-lg border border-[#e2a66e]/40 bg-[#e2a66e]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#f5d5aa] transition hover:bg-[#e2a66e]/25 disabled:opacity-50"
-                      >
-                        {associating ? 'Linking...' : 'Link Pass to Account'}
-                      </button>
-                    )}
-                  <button
-                    type="button"
-                    disabled={authBusy}
-                    onClick={() => void handleGoogleSignOut()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] text-[#9da3b0] transition hover:border-white/20 hover:text-[#f3f1ec]"
-                  >
-                    <LogOut className="h-3 w-3" />
-                    Sign out
-                  </button>
-                </div>
+                  )}
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={() => void handleGoogleSignOut()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] text-[#9da3b0] transition hover:border-white/20 hover:text-[#f3f1ec]"
+                >
+                  <LogOut className="h-3 w-3" />
+                  Sign out
+                </button>
               </div>
-
-              {!gateMode && (
-                <div className="flex gap-2 border-t border-white/[0.06] pt-2.5">
-                  <input
-                    type="text"
-                    value={displayNameInput}
-                    onChange={(e) => setDisplayNameInput(e.target.value)}
-                    placeholder={firestoreProfile?.displayName || 'Cloud profile display name'}
-                    maxLength={80}
-                    className="min-w-0 flex-1 rounded-lg border border-white/12 bg-[#141822] px-2.5 py-1.5 text-xs text-[#f3f1ec] placeholder:text-[#5c6270] focus:border-[#e2a66e] focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={savingCloudName}
-                    onClick={() => void handleSaveCloudDisplayName()}
-                    className="shrink-0 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-[#d8dce5] transition hover:border-[#e2a66e]/50 hover:text-[#f3f1ec] disabled:opacity-50"
-                  >
-                    {savingCloudName ? 'Saving...' : 'Save Cloud Profile'}
-                  </button>
-                </div>
-              )}
-            </div>
+            </>
           ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <>
               <div className="min-w-0">
                 <p className="text-xs font-medium text-[#d8dce5]">
-                  {authReady ? 'Google Account Sign-In' : 'Checking Google session...'}
+                  Optional Google Account Link
                 </p>
                 <p className="text-[11px] text-[#8d93a1]">
-                  Sign in with Google to create your cloud profile and link beta access across refreshes.
+                  Associate your invitation with Google to restore beta access across devices.
                 </p>
               </div>
               <button
                 type="button"
-                disabled={authBusy || !authReady}
+                disabled={authBusy}
                 onClick={() => void handleGoogleSignIn()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-[#f3f1ec] transition hover:border-[#e2a66e]/50 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-[#f3f1ec] transition hover:border-[#e2a66e]/50"
               >
                 <LogIn className="h-3.5 w-3.5 text-[#e2a66e]" />
                 {authBusy ? 'Signing in...' : 'Sign in with Google'}
               </button>
-            </div>
+            </>
           )}
         </div>
-
-        {!gateMode && (
-          <div className="mt-2.5">
-            <button
-              type="button"
-              onClick={() => setOwnershipOpen((prev) => !prev)}
-              className="text-[11px] font-medium text-[#9da3b0] underline-offset-4 hover:text-[#e2a66e] hover:underline"
-            >
-              {ownershipOpen
-                ? 'Hide Firestore ownership check'
-                : 'Verify account & Firestore ownership'}
-            </button>
-
-            {ownershipOpen && (
-              <div className="mt-2 space-y-2 rounded-lg border border-white/[0.07] bg-[#0e1118] p-3 text-xs">
-                <p className="text-[11px] text-[#9da3b0]">
-                  Verifies reading/writing your own <span className="font-mono">/users/{firebaseUser?.uid || '{uid}'}</span> record and confirms cross-user reads are blocked.
-                </p>
-                <button
-                  type="button"
-                  disabled={ownershipBusy}
-                  onClick={() => void handleRunOwnershipCheck()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-[11px] font-medium text-[#f3f1ec] transition hover:border-[#e2a66e]/50 disabled:opacity-50"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5 text-[#e2a66e]" />
-                  {ownershipBusy ? 'Checking rules...' : 'Run Ownership Check'}
-                </button>
-                {ownershipCheckResult && (
-                  <div
-                    className={`space-y-1 rounded-lg border px-2.5 py-2 text-[11px] ${
-                      ownershipCheckResult.ok
-                        ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200'
-                        : 'border-amber-400/25 bg-amber-500/10 text-amber-200'
-                    }`}
-                  >
-                    {ownershipCheckResult.ownCheck && <p>{ownershipCheckResult.ownCheck}</p>}
-                    {ownershipCheckResult.crossUserCheck && (
-                      <p>{ownershipCheckResult.crossUserCheck}</p>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
 
         {/* Active Pass Display */}
         {activeAccess && (
