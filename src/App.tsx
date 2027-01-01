@@ -58,6 +58,10 @@ import {apiFetch} from './lib/apiClient';
 import {auth, testConnection} from './lib/firebase';
 import {fetchBetaStatus, type StoredBetaReceipt} from './lib/betaClient';
 import {
+  ensureFirestoreUserProfile,
+  type FirestoreUserProfile,
+} from './lib/firebaseBeta';
+import {
   createIsolatedProfile,
   loadProfileRegistry,
   migrateLegacyKeysToDefaultProfile,
@@ -188,9 +192,12 @@ export default function App() {
     readScopedJson<StoredBetaReceipt | null>(profileRegistry.activeProfileId, 'beta_access', null)
   );
   const [betaStatus, setBetaStatus] = useState<BetaStatusResponse | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [firebaseIdToken, setFirebaseIdToken] = useState<string | null>(null);
+  const [firestoreProfile, setFirestoreProfile] = useState<FirestoreUserProfile | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
+  const previousAuthUidRef = useRef<string | null>(null);
 
   const [wipeNonce, setWipeNonce] = useState(0);
   const [wipeReport, setWipeReport] = useState<WipeReport | null>(null);
@@ -245,15 +252,28 @@ export default function App() {
     void testConnection();
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
+      setAuthReady(true);
       if (user) {
+        previousAuthUidRef.current = user.uid;
         try {
           const token = await user.getIdToken();
           setFirebaseIdToken(token);
         } catch {
           setFirebaseIdToken(null);
         }
+        try {
+          const profile = await ensureFirestoreUserProfile(user, settingsRef.current.avatarMode);
+          setFirestoreProfile(profile);
+        } catch {
+          setFirestoreProfile(null);
+        }
       } else {
         setFirebaseIdToken(null);
+        setFirestoreProfile(null);
+        if (previousAuthUidRef.current) {
+          previousAuthUidRef.current = null;
+          setAdminToken(null);
+        }
       }
     });
     return () => unsubscribe();
@@ -1569,14 +1589,17 @@ export default function App() {
                   activeProfileId={activeProfileId}
                   activeProfileLabel={activeProfileLabel}
                   avatarMode={settings.avatarMode}
+                  authReady={authReady}
                   firebaseUser={firebaseUser}
                   firebaseIdToken={firebaseIdToken}
+                  firestoreProfile={firestoreProfile}
                   betaReceipt={betaReceipt}
                   betaStatus={betaStatus}
                   adminToken={adminToken}
                   initialInviteCode={initialInviteCode}
                   onSaveReceipt={handleSaveBetaReceipt}
                   onSetAdminToken={setAdminToken}
+                  onUpdateFirestoreProfile={setFirestoreProfile}
                   onRefreshStatus={refreshBetaStatus}
                 />
               )}
@@ -1732,14 +1755,17 @@ export default function App() {
                   activeProfileId={activeProfileId}
                   activeProfileLabel={activeProfileLabel}
                   avatarMode={settings.avatarMode}
+                  authReady={authReady}
                   firebaseUser={firebaseUser}
                   firebaseIdToken={firebaseIdToken}
+                  firestoreProfile={firestoreProfile}
                   betaReceipt={betaReceipt}
                   betaStatus={betaStatus}
                   adminToken={adminToken}
                   initialInviteCode={initialInviteCode}
                   onSaveReceipt={handleSaveBetaReceipt}
                   onSetAdminToken={setAdminToken}
+                  onUpdateFirestoreProfile={setFirestoreProfile}
                   onRefreshStatus={refreshBetaStatus}
                 />
               </div>
@@ -1802,14 +1828,17 @@ export default function App() {
             activeProfileId={activeProfileId}
             activeProfileLabel={activeProfileLabel}
             avatarMode={settings.avatarMode}
+            authReady={authReady}
             firebaseUser={firebaseUser}
             firebaseIdToken={firebaseIdToken}
+            firestoreProfile={firestoreProfile}
             betaReceipt={betaReceipt}
             betaStatus={betaStatus}
             adminToken={adminToken}
             initialInviteCode={initialInviteCode}
             onSaveReceipt={handleSaveBetaReceipt}
             onSetAdminToken={setAdminToken}
+            onUpdateFirestoreProfile={setFirestoreProfile}
             onRefreshStatus={refreshBetaStatus}
             onDismissGate={() => {
               setDesktopTab('chat');

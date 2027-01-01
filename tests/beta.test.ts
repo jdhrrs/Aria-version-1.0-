@@ -126,6 +126,31 @@ describe('BETA-001 & BETA-003: Atomic Invite Generation & Concurrency Control', 
     });
     expect(second.ok).toBe(false);
     expect(second.httpStatus).toBe(409);
+
+    await svc.setInviteGateEnabled(true);
+
+    // When signed out (no firebaseUid), Google-linked betaToken must deny access
+    const signedOutCheck = svc.getAccessStatus({
+      betaToken: first.betaToken,
+      profileId: 'same-profile',
+    });
+    expect(signedOutCheck.authorized).toBe(false);
+
+    // Wrong user UID must also be denied
+    const wrongUserCheck = svc.getAccessStatus({
+      betaToken: first.betaToken,
+      firebaseUid: 'uid-bob',
+      profileId: 'same-profile',
+    });
+    expect(wrongUserCheck.authorized).toBe(false);
+
+    // Signing back in with the same Google UID restores access immediately
+    const signedBackInCheck = svc.getAccessStatus({
+      betaToken: first.betaToken,
+      firebaseUid: 'uid-alice',
+      profileId: 'same-profile',
+    });
+    expect(signedBackInCheck.authorized).toBe(true);
   });
 });
 

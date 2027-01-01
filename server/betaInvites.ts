@@ -779,6 +779,24 @@ export class BetaInviteService {
           },
         };
       }
+      if (record.firebaseUid && params.firebaseUid !== record.firebaseUid) {
+        return {
+          inviteGateEnabled: this.state.inviteGateEnabled,
+          authorized: false,
+          reason: 'Sign in with your linked Google account to access this beta pass.',
+          access: {
+            accessId: record.accessId,
+            codeId: record.codeId,
+            accountKey: record.accountKey,
+            profileId: record.profileId,
+            firebaseUid: record.firebaseUid,
+            email: record.email,
+            displayName: record.displayName,
+            status: record.status,
+            redeemedAt: record.redeemedAt,
+          },
+        };
+      }
       return {
         inviteGateEnabled: this.state.inviteGateEnabled,
         authorized: true,
